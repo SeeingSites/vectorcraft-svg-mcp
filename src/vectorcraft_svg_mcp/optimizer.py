@@ -1,0 +1,205 @@
+"""SVG optimization (scour) and structural/perceptual quality metrics."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from scour import scour
+
+
+@dataclass
+class SvgMetrics:
+    valid_xml: bool
+    bytes: int
+    path_count: int
+    shape_count: int
+    group_count: int
+    view_box: str | None
+    width: str | None
+    height: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OptimizeResult:
+    svg: str
+    before: SvgMetrics
+    after: SvgMetrics
+    reduction_bytes: int
+    reduction_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "before": self.before.to_dict(),
+            "after": self.after.to_dict(),
+            "reduction_bytes": self.reduction_bytes,
+            "reduction_pct": self.reduction_pct,
+        }
+
+
+def inspect_svg(svg_text: str) -> SvgMetrics:
+    raw_bytes = len(svg_text.encode("utf-8"))
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return SvgMetrics(
+            valid_xml=False,
+            bytes=raw_bytes,
+            path_count=0,
+            shape_count=0,
+            group_count=0,
+            view_box=None,
+            width=None,
+            height=None,
+        )
+
+    def _local(tag: str) -> str:
+        return tag.split("}", 1)[-1] if "}" in tag else tag
+
+    path_count = 0
+    shape_count = 0
+    group_count = 0
+    shape_tags = {"path", "rect", "circle", "ellipse", "polygon", "polyline", "line"}
+    for elem in root.iter():
+        tag = _local(elem.tag)
+        if tag == "path":
+            path_count += 1
+        if tag in shape_tags:
+            shape_count += 1
+        if tag == "g":
+            group_count += 1
+
+    return SvgMetrics(
+        valid_xml=True,
+        bytes=raw_bytes,
+        path_count=path_count,
+        shape_count=shape_count,
+        group_count=group_count,
+        view_box=root.attrib.get("viewBox"),
+        width=root.attrib.get("width"),
+        height=root.attrib.get("height"),
+    )
+
+
+def ensure_viewbox(svg_text: str) -> str:
+    """Ensure the root <svg> element has a viewBox if width/height are numeric."""
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return svg_text
+
+    if "viewBox" not in root.attrib:
+        w = root.attrib.get("width", "")
+        h = root.attrib.get("height", "")
+        mw = re.match(r"^([0-9]+(?:\.[0-9]+)?)", w.strip())
+        mh = re.match(r"^([0-9]+(?:\.[0-9]+)?)", h.strip())
+        if mw and mh:
+            root.attrib["viewBox"] = f"0 0 {mw.group(1)} {mh.group(1)}"
+            ET.register_namespace("", "http://www.w3.org/2000/svg")
+            return ET.tostring(root, encoding="unicode")
+    return svg_text
+
+
+def optimize_svg_string(svg_text: str, digits: int = 3) -> OptimizeResult:
+    normalized = ensure_viewbox(svg_text)
+    before = inspect_svg(normalized)
+
+    options = scour.sanitizeOptions(options=None)
+    options.digits = max(1, min(6, int(digits)))
+    options.strip_comments = True
+    options.strip_xml_prolog = True
+    options.remove_metadata = True
+    options.remove_descriptive_elements = True
+    options.enable_viewboxing = True
+    options.indent_type = "none"
+    options.newlines = False
+    options.shorten_ids = True
+    options.strip_ids = False
+    options.simple_colors = True
+    options.group_collapse = True
+
+    optimized = scour.scourString(normalized, options=options)
+    after = inspect_svg(optimized)
+
+    # Keep original if scour somehow expanded or broke XML
+    if not after.valid_xml or after.bytes > before.bytes:
+        optimized = normalized
+        after = before
+
+    reduction_bytes = max(0, before.bytes - after.bytes)
+    reduction_pct = round((reduction_bytes / before.bytes) * 100.0, 2) if before.bytes > 0 else 0.0
+
+    return OptimizeResult(
+        svg=optimized,
+        before=before,
+        after=after,
+        reduction_bytes=reduction_bytes,
+        reduction_pct=reduction_pct,
+    )
+
+
+def score_svg_quality(
+    svg_text: str,
+    max_recommended_paths: int = 300,
+    source_image_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute a 0..1 quality score using structural heuristics and optional raster SSIM/MAE."""
+    metrics = inspect_svg(svg_text)
+    if not metrics.valid_xml or metrics.shape_count == 0:
+        return {
+            "score": 0.0,
+            "method": "structural",
+            "reason": "Invalid XML or zero vector shapes produced.",
+            "metrics": metrics.to_dict(),
+        }
+
+    # Structural score: penalize severe path bloat or oversized output
+    path_ratio = metrics.shape_count / max(1, max_recommended_paths)
+    if path_ratio <= 1.0:
+        structural_score = 0.92
+    elif path_ratio <= 2.0:
+        structural_score = 0.85 - 0.10 * (path_ratio - 1.0)
+    else:
+        structural_score = max(0.45, 0.75 - 0.08 * (path_ratio - 2.0))
+
+    if not metrics.view_box:
+        structural_score -= 0.05
+
+    # Optional pixel comparison if cairosvg is installed
+    pixel_score: float | None = None
+    if source_image_path is not None:
+        try:
+            import io
+            import cairosvg  # type: ignore
+            from PIL import Image, ImageChops, ImageStat
+
+            png_bytes = cairosvg.svg2png(bytestring=svg_text.encode("utf-8"), output_width=256, output_height=256)
+            with Image.open(source_image_path) as src_raw, Image.open(io.BytesIO(png_bytes)) as ren_raw:
+                src = src_raw.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
+                ren = ren_raw.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
+                diff = ImageChops.difference(src, ren)
+                mae = sum(ImageStat.Stat(diff).mean) / (4.0 * 255.0)
+                pixel_score = round(max(0.0, min(1.0, 1.0 - mae * 2.2)), 4)
+        except Exception:
+            pixel_score = None
+
+    if pixel_score is not None:
+        final_score = round(0.7 * pixel_score + 0.3 * structural_score, 4)
+        method = "hybrid_pixel_structural"
+    else:
+        final_score = round(max(0.0, min(1.0, structural_score)), 4)
+        method = "structural"
+
+    return {
+        "score": final_score,
+        "method": method,
+        "structural_score": round(structural_score, 4),
+        "pixel_score": pixel_score,
+        "metrics": metrics.to_dict(),
+    }

@@ -1,0 +1,146 @@
+"""Image analysis and routing recommendations (preset, backend, local vs frontier)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageFilter, ImageStat
+
+
+@dataclass
+class ImageAnalysis:
+    path: str
+    format: str
+    width: int
+    height: int
+    mode: str
+    has_transparency: bool
+    transparent_ratio: float
+    is_monochrome: bool
+    estimated_palette_colors: int
+    edge_density: float
+    complexity: str  # "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
+    recommended_preset: str  # "logo" | "icon" | "illustration" | "photo"
+    recommended_backend: str  # "vectorcraft" | "vtracer" | "potrace"
+    recommended_mode: str  # "deterministic" | "local" | "hybrid"
+    frontier_needed: bool
+    reasoning: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def analyze_image_file(
+    image_path: str | Path,
+    vectorcraft_available: bool = False,
+    potrace_available: bool = False,
+) -> ImageAnalysis:
+    p = Path(image_path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Image not found: {p}")
+
+    with Image.open(p) as img:
+        fmt = img.format or p.suffix.lstrip(".").upper() or "UNKNOWN"
+        width, height = img.size
+        mode = img.mode
+
+        rgba = img.convert("RGBA")
+        # Downsample copy for fast, consistent analysis
+        sample = rgba.copy()
+        sample.thumbnail((256, 256), Image.Resampling.LANCZOS)
+
+        alpha = sample.getchannel("A")
+        alpha_hist = alpha.histogram()
+        total_px = max(1, sample.width * sample.height)
+        transparent_px = sum(alpha_hist[:250])
+        transparent_ratio = round(transparent_px / total_px, 4)
+        has_transparency = transparent_ratio > 0.005
+
+        rgb = sample.convert("RGB")
+        # Check whether image is effectively monochrome/grayscale
+        r, g, b = rgb.split()
+        _get = lambda ch: list(ch.get_flattened_data() if hasattr(ch, "get_flattened_data") else ch.getdata())
+        r_data = _get(r)
+        g_data = _get(g)
+        b_data = _get(b)
+        chroma_pixels = sum(
+            1 for rv, gv, bv in zip(r_data, g_data, b_data)
+            if max(abs(rv - gv), abs(gv - bv), abs(rv - bv)) > 12
+        )
+        is_monochrome = (chroma_pixels / total_px) < 0.02
+
+        # Estimate distinct quantized colors (16-level per channel -> 4096 buckets)
+        quant = rgb.quantize(colors=64, method=Image.Quantize.MEDIANCUT)
+        q_hist = [c for c in quant.histogram() if c >= max(3, int(total_px * 0.001))]
+        estimated_palette_colors = len(q_hist)
+
+        # Edge density via FIND_EDGES
+        gray = rgb.convert("L")
+        edges = gray.filter(ImageFilter.FIND_EDGES)
+        edge_mean = ImageStat.Stat(edges).mean[0]
+        edge_density = round(edge_mean / 255.0, 4)
+
+    # Classify complexity and recommend preset + workflow tier
+    if is_monochrome and estimated_palette_colors <= 6:
+        complexity = "simple_mono"
+        recommended_preset = "icon" if max(width, height) <= 512 else "logo"
+        recommended_backend = (
+            "vectorcraft" if vectorcraft_available else ("potrace" if potrace_available else "vtracer")
+        )
+        recommended_mode = "deterministic"
+        frontier_needed = False
+        reasoning = (
+            "Monochrome artwork with low color count; deterministic tracing produces clean, "
+            "compact paths at $0 model cost."
+        )
+    elif estimated_palette_colors <= 16 and edge_density < 0.16:
+        complexity = "logo_icon"
+        recommended_preset = "icon" if max(width, height) <= 384 else "logo"
+        recommended_backend = "vectorcraft" if vectorcraft_available else "vtracer"
+        recommended_mode = "deterministic"
+        frontier_needed = False
+        reasoning = (
+            "Clean graphic/logo with limited color palette; deterministic tracing + scour optimization "
+            "is sufficient, with optional local LLM parameter tuning."
+        )
+    elif estimated_palette_colors <= 42 and edge_density < 0.25:
+        complexity = "illustration"
+        recommended_preset = "illustration"
+        recommended_backend = "vectorcraft" if vectorcraft_available else "vtracer"
+        recommended_mode = "local"
+        frontier_needed = False
+        reasoning = (
+            "Multi-color illustration; local tracing + optional local VLM/LLM critique handles "
+            "color-layer tradeoffs without frontier API costs."
+        )
+    else:
+        complexity = "complex_photo"
+        recommended_preset = "photo"
+        recommended_backend = "vectorcraft" if vectorcraft_available else "vtracer"
+        recommended_mode = "hybrid"
+        frontier_needed = True
+        reasoning = (
+            "High color count / dense texture; start with deterministic + local model tier and "
+            "escalate to frontier only if quality score drops below threshold."
+        )
+
+    return ImageAnalysis(
+        path=str(p),
+        format=fmt,
+        width=width,
+        height=height,
+        mode=mode,
+        has_transparency=has_transparency,
+        transparent_ratio=transparent_ratio,
+        is_monochrome=is_monochrome,
+        estimated_palette_colors=estimated_palette_colors,
+        edge_density=edge_density,
+        complexity=complexity,
+        recommended_preset=recommended_preset,
+        recommended_backend=recommended_backend,
+        recommended_mode=recommended_mode,
+        frontier_needed=frontier_needed,
+        reasoning=reasoning,
+    )
