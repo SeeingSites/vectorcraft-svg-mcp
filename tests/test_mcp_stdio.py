@@ -11,6 +11,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from PIL import Image, ImageDraw
 
+from conftest import server_env
+
 
 def test_mcp_stdio_roundtrip(tmp_path: Path) -> None:
     src = tmp_path / "icon.png"
@@ -24,6 +26,9 @@ def test_mcp_stdio_roundtrip(tmp_path: Path) -> None:
         params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "vectorcraft_svg_mcp.server"],
+            # The SDK passes only a minimal environment by default; pass the hermetic one
+            # (no real local model, no frontier key) plus a non-default threshold.
+            env=server_env(HYBRID_QUALITY_THRESHOLD="0.5"),
         )
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -60,5 +65,11 @@ def test_mcp_stdio_roundtrip(tmp_path: Path) -> None:
                 assert cv_json["ok"] is True
                 assert out.is_file()
                 assert cv_json["final_metrics"]["valid_xml"] is True
+                # The server must honor HYBRID_QUALITY_THRESHOLD when the caller omits it.
+                assert cv_json["quality_threshold"] == 0.5
+                assert cv_json["frontier_escalated"] is False
+
+                bad = await session.call_tool("analyze_image", {"input_path": str(tmp_path / "missing.png")})
+                assert (getattr(bad, "is_error", None) or getattr(bad, "isError", None)) is True
 
     asyncio.run(_run())

@@ -33,9 +33,18 @@ Input Image (PNG / JPG / WebP / BMP / TIFF)
    ▼
 [4. Quality Gate (hybrid mode)]
    ├── score >= HYBRID_QUALITY_THRESHOLD (default 0.80) ──► Done ($0 frontier cost)
-   └── score <  threshold AND FRONTIER_API_KEY set      ──► Escalate to frontier model,
+   └── score <  threshold AND FRONTIER_API_KEY set
+       AND a pixel comparison was possible AND backend is vtracer
+                                                       ──► Escalate to frontier model,
                                                             re-trace with refined params
 ```
+
+### How the pieces behave
+
+- **Quality score.** With the `render` extra (cairosvg + the system libcairo), the SVG is rendered and compared with the source at the source's aspect ratio, both flattened onto white. Without it, the score only looks at path count, so hybrid mode **never escalates to a paid model on a structural-only score** (a retry could only "win" by dropping detail); the result's `warnings` says so.
+- **Model tuning** (local, hybrid, frontier) only adjusts vtracer, so it is skipped when the backend is potrace or VectorCraft. A model may only change `filter_speckle`, `color_precision`, `layer_difference`, `corner_threshold` and `path_precision`; anything else, and any out-of-range or non-numeric value, is dropped or clamped (see `sanitizer_notes` in `llm_trace`).
+- **VectorCraft bridge.** Upstream reports failures as `isError` tool results; the bridge treats them as errors, retries the trace with the engine's defaults if VectorCraft rejects the preset parameters, and refuses an export that holds only the embedded raster. With `backend="auto"`, a VectorCraft failure falls back to vtracer with a warning. Every call has a timeout (`VECTORCRAFT_TIMEOUT_SECONDS`, default 120).
+- **Warnings.** Every conversion returns a `warnings` list (blank output, skipped escalation, fallback). Check it.
 
 ### Cost Guidance: Local vs. Frontier
 
@@ -61,9 +70,11 @@ For another bot or automation script, pass `--json` for pure machine-readable ou
 
 `install.sh` is idempotent and non-interactive:
 1. Creates `.venv` (using `uv` if available, otherwise `python3 -m venv`).
-2. Installs `vectorcraft-svg-mcp` and all Python dependencies (`mcp`, `vtracer`, `pillow`, `scour`, `httpx`, `pydantic`).
+2. Installs `vectorcraft-svg-mcp` and all Python dependencies (`mcp`, `vtracer`, `pillow`, `scour`, `httpx`, `pydantic`, plus `cairosvg` for pixel-based quality scores).
 3. Writes a ready-to-use `.mcp.json` with absolute paths.
 4. Runs the real MCP stdio self-test (`python -m vectorcraft_svg_mcp.selftest`).
+
+With `--json`, stdout is always one JSON object, including `{"ok": false, "error": ...}` when a step fails, and the script exits non-zero if the self-test fails.
 
 ## MCP Tools Exposed (stdio transport)
 
@@ -103,3 +114,5 @@ If you want to run `storytold/vectorcraft`'s full Rust engine behind the `vector
 ```bash
 .venv/bin/pytest -v
 ```
+
+Tests are hermetic: they never call a real local model, a frontier API or an installed `vectorcraft-cli` (fakes stand in for all three). CI runs them on Python 3.11 with the oldest supported `mcp` and `vtracer`, and on 3.12 and 3.13 with the newest, plus `install.sh --json`.

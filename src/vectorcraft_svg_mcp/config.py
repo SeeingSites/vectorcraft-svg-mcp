@@ -42,6 +42,7 @@ class RuntimeConfig:
     frontier_api_key: str
     hybrid_quality_threshold: float
     llm_timeout_seconds: float
+    vectorcraft_timeout_seconds: float = 120.0
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -56,6 +57,7 @@ class RuntimeConfig:
             frontier_api_key=os.environ.get("FRONTIER_API_KEY", "").strip(),
             hybrid_quality_threshold=float(os.environ.get("HYBRID_QUALITY_THRESHOLD", "0.80")),
             llm_timeout_seconds=float(os.environ.get("LLM_TIMEOUT_SECONDS", "30")),
+            vectorcraft_timeout_seconds=float(os.environ.get("VECTORCRAFT_TIMEOUT_SECONDS", "120")),
         )
 
     @property
