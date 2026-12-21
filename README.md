@@ -109,6 +109,18 @@ If you want to run `storytold/vectorcraft`'s full Rust engine behind the `vector
 .venv/bin/vectorcraft-svg-cli batch ./images -o ./svgs --mode deterministic
 ```
 
+## Round-trip accuracy benchmark
+
+`benchmarks/roundtrip.py` traces images to SVG, renders each SVG back to pixels and compares it with the original (SSIM, PSNR, CIE76 colour difference, edge F1, size, time). It uses a built-in synthetic set, or your own images with `--images DIR`.
+
+```bash
+.venv/bin/pip install -e ".[bench]"
+.venv/bin/python benchmarks/roundtrip.py --backends vtracer,potrace
+.venv/bin/python benchmarks/roundtrip.py --images ./my-logos --modes deterministic,local
+```
+
+CI runs it with `--min-ssim 0.7` as a regression gate. Typical results (vtracer, deterministic): flat logos, icons and text 0.98–0.99 SSIM; line art 0.96; flat illustrations 0.96; smooth gradients 0.92 SSIM but ~12 dB PSNR (tracing flattens gradients into bands); noisy photos 0.77. potrace is monochrome, so use it only for black-and-white art, where it matches vtracer with far fewer paths.
+
 ## Running Tests
 
 ```bash

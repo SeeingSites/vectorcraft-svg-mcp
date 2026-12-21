@@ -243,3 +243,26 @@ def test_hung_vectorcraft_cli_times_out(tmp_path: Path) -> None:
     assert time.monotonic() - t0 < 10
     assert status["mcp_probe_ok"] is False
     assert "did not answer" in status["mcp_probe_error"]
+
+
+def test_optimizer_keeps_coordinates_on_large_drawings() -> None:
+    # scour's precision is significant digits: at 2 digits, 987.65 became 990 and large
+    # images came back shifted and warped. Coordinates must survive to ~0.01.
+    import re
+
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900">'
+        '<path d="M512.37 900.12L987.65 12.5L1100.25 450.75Z" transform="translate(13.37 7.25)"/></svg>'
+    )
+    opt = optimize_svg_string(svg, digits=2)
+    nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", opt.svg.split("<path", 1)[1])]
+    for expected in (512.37, 900.12, 13.37):
+        assert any(abs(n - expected) < 0.011 for n in nums), (expected, opt.svg)
+
+
+def test_unreachable_local_model_is_reported(tmp_path: Path) -> None:
+    src = tmp_path / "badge.png"
+    _flat_badge(src)
+    res = VectorCraftPipeline().convert(src, tmp_path / "b.svg", mode="local", backend="vtracer")
+    assert res["tiers_invoked"] == ["deterministic"]
+    assert any("Local model tuning did not run" in w for w in res["warnings"])

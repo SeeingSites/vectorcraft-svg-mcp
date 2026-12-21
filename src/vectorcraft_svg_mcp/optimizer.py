@@ -109,12 +109,30 @@ def ensure_viewbox(svg_text: str) -> str:
     return svg_text
 
 
+def _coordinate_extent(metrics: SvgMetrics) -> float:
+    """Largest coordinate magnitude the document is drawn in (viewBox, else width/height)."""
+    for raw in (metrics.view_box, f"{metrics.width or ''} {metrics.height or ''}"):
+        nums = [abs(float(n)) for n in re.findall(r"-?[0-9]+(?:\.[0-9]+)?", raw or "")]
+        if nums:
+            return max(nums)
+    return 10000.0
+
+
+def significant_digits_for(metrics: SvgMetrics, decimals: int) -> int:
+    """scour's precision is in significant digits, not decimal places. With 2 significant
+    digits a coordinate of 512.37 becomes 510, which visibly shifts and warps any image
+    wider than ~100 px. Keep every integer digit of the coordinate range plus `decimals`."""
+    integer_digits = len(str(int(_coordinate_extent(metrics)))) if _coordinate_extent(metrics) >= 1 else 1
+    return max(3, min(10, integer_digits + max(0, int(decimals))))
+
+
 def optimize_svg_string(svg_text: str, digits: int = 3) -> OptimizeResult:
+    """Optimize with scour, keeping `digits` decimal places of the drawing's coordinates."""
     normalized = ensure_viewbox(svg_text)
     before = inspect_svg(normalized)
 
     options = scour.sanitizeOptions(options=None)
-    options.digits = max(1, min(6, int(digits)))
+    options.digits = significant_digits_for(before, digits)
     options.strip_comments = True
     options.strip_xml_prolog = True
     options.remove_metadata = True
