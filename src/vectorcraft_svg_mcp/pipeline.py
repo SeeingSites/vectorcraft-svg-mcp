@@ -174,12 +174,16 @@ class VectorCraftPipeline:
             if advice.used:
                 tiers_invoked.append("local")
                 overrides.update(advice.recommended_overrides)
+            else:
+                warnings.append(f"Local model tuning did not run: {advice.error}")
             llm_notes.append(advice.to_dict())
         elif mode_norm == "frontier":
             advice = self.llm.suggest_params("frontier", analysis, resolved_preset, preset_obj.vtracer)
             if advice.used:
                 tiers_invoked.append("frontier")
                 overrides.update(advice.recommended_overrides)
+            else:
+                warnings.append(f"Frontier model tuning did not run: {advice.error}")
             llm_notes.append(advice.to_dict())
 
         with tempfile.TemporaryDirectory(prefix="vc-pre-") as tmp:
@@ -220,6 +224,7 @@ class VectorCraftPipeline:
             # Without a pixel comparison the score only counts paths, so a paid retry could only
             # "win" by dropping detail; and the frontier can only tune vtracer.
             escalated = False
+            frontier_retry_kept = False
             below = mode_norm == "hybrid" and quality["score"] < threshold
             traced_nothing = quality.get("metrics", {}).get("shape_count", 1) == 0
             if below and traced_nothing:
@@ -264,6 +269,7 @@ class VectorCraftPipeline:
                         source_image_path=work_img,
                     )
                     if retry_quality["score"] >= quality["score"]:
+                        frontier_retry_kept = True
                         svg_text = retry_svg
                         opt_info = retry_opt_info
                         quality = retry_quality
@@ -284,6 +290,7 @@ class VectorCraftPipeline:
             "mode_requested": mode_norm,
             "tiers_invoked": tiers_invoked,
             "frontier_escalated": escalated,
+            "frontier_retry_kept": frontier_retry_kept,
             "quality_threshold": threshold,
             "preset_used": resolved_preset,
             "backend_used": resolved_backend,

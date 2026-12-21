@@ -96,6 +96,7 @@ async def optimize_svg(
 ) -> str:
     """Optimize an SVG file or raw SVG string with scour and report byte/path reduction.
 
+    digits is the number of decimal places kept for coordinates (default 3).
     Provide either input_path or svg_content. If output_path is omitted and input_path
     is provided, writes to <stem>.opt.svg alongside the input file.
     """
