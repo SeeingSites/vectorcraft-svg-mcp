@@ -6,9 +6,12 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from scour import scour
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 
 @dataclass
@@ -116,7 +119,10 @@ def optimize_svg_string(svg_text: str, digits: int = 3) -> OptimizeResult:
     options.strip_xml_prolog = True
     options.remove_metadata = True
     options.remove_descriptive_elements = True
-    options.enable_viewboxing = True
+    # Keep width/height: ensure_viewbox() already added a viewBox, and scour's
+    # "viewboxing" would replace the intrinsic size with 100%, which makes the SVG
+    # render at the wrong size in <img> tags and most design tools.
+    options.enable_viewboxing = False
     options.indent_type = "none"
     options.newlines = False
     options.shorten_ids = True
@@ -142,6 +148,45 @@ def optimize_svg_string(svg_text: str, digits: int = 3) -> OptimizeResult:
         reduction_bytes=reduction_bytes,
         reduction_pct=reduction_pct,
     )
+
+
+def _flatten_on_white(img: "Image.Image") -> "Image.Image":
+    from PIL import Image
+
+    rgba = img.convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    return Image.alpha_composite(bg, rgba).convert("RGB")
+
+
+def _pixel_similarity(svg_text: str, source_image_path: str | Path, side: int = 256) -> float:
+    """Render the SVG and compare it with the source raster.
+
+    Both images are flattened onto white (so a transparent background does not count as
+    a difference) and compared at the source's own aspect ratio (so tall or wide images
+    are not letterboxed against a stretched source).
+    """
+    import io
+
+    import cairosvg  # type: ignore
+    from PIL import Image, ImageChops, ImageStat
+
+    with Image.open(source_image_path) as src_raw:
+        sw, sh = src_raw.size
+        scale = side / max(sw, sh)
+        size = (max(1, round(sw * scale)), max(1, round(sh * scale)))
+        src = _flatten_on_white(src_raw).resize(size, Image.Resampling.LANCZOS)
+
+    png_bytes = cairosvg.svg2png(
+        bytestring=svg_text.encode("utf-8"), output_width=size[0], output_height=size[1]
+    )
+    with Image.open(io.BytesIO(png_bytes)) as ren_raw:
+        ren = _flatten_on_white(ren_raw)
+        if ren.size != size:
+            ren = ren.resize(size, Image.Resampling.LANCZOS)
+
+    diff = ImageChops.difference(src, ren)
+    mae = sum(ImageStat.Stat(diff).mean) / (3.0 * 255.0)
+    return round(max(0.0, min(1.0, 1.0 - mae * 2.2)), 4)
 
 
 def score_svg_quality(
@@ -173,21 +218,13 @@ def score_svg_quality(
 
     # Optional pixel comparison if cairosvg is installed
     pixel_score: float | None = None
+    pixel_error: str | None = None
     if source_image_path is not None:
         try:
-            import io
-            import cairosvg  # type: ignore
-            from PIL import Image, ImageChops, ImageStat
-
-            png_bytes = cairosvg.svg2png(bytestring=svg_text.encode("utf-8"), output_width=256, output_height=256)
-            with Image.open(source_image_path) as src_raw, Image.open(io.BytesIO(png_bytes)) as ren_raw:
-                src = src_raw.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
-                ren = ren_raw.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
-                diff = ImageChops.difference(src, ren)
-                mae = sum(ImageStat.Stat(diff).mean) / (4.0 * 255.0)
-                pixel_score = round(max(0.0, min(1.0, 1.0 - mae * 2.2)), 4)
-        except Exception:
+            pixel_score = _pixel_similarity(svg_text, source_image_path)
+        except Exception as exc:  # cairosvg missing, libcairo missing, or render failure
             pixel_score = None
+            pixel_error = f"{type(exc).__name__}: {exc}"[:200]
 
     if pixel_score is not None:
         final_score = round(0.7 * pixel_score + 0.3 * structural_score, 4)
@@ -201,5 +238,6 @@ def score_svg_quality(
         "method": method,
         "structural_score": round(structural_score, 4),
         "pixel_score": pixel_score,
+        "pixel_error": pixel_error,
         "metrics": metrics.to_dict(),
     }

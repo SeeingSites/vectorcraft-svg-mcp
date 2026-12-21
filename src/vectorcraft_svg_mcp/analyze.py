@@ -6,7 +6,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageFilter, ImageStat, UnidentifiedImageError
+
+# Share of pixels (after flattening onto white) whose gray level is a mid-tone.
+# Anti-aliased black-on-white art sits well under this; photos and color art sit well above.
+MONO_MIDTONE_MAX = 0.12
 
 
 @dataclass
@@ -21,6 +25,7 @@ class ImageAnalysis:
     is_monochrome: bool
     estimated_palette_colors: int
     edge_density: float
+    midtone_ratio: float
     complexity: str  # "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
     recommended_preset: str  # "logo" | "icon" | "illustration" | "photo"
     recommended_backend: str  # "vectorcraft" | "vtracer" | "potrace"
@@ -41,7 +46,13 @@ def analyze_image_file(
     if not p.is_file():
         raise FileNotFoundError(f"Image not found: {p}")
 
-    with Image.open(p) as img:
+    try:
+        img_ctx = Image.open(p)
+        img_ctx.load()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Could not read {p.name} as an image: {exc}") from exc
+
+    with img_ctx as img:
         fmt = img.format or p.suffix.lstrip(".").upper() or "UNKNOWN"
         width, height = img.size
         mode = img.mode
@@ -58,7 +69,10 @@ def analyze_image_file(
         transparent_ratio = round(transparent_px / total_px, 4)
         has_transparency = transparent_ratio > 0.005
 
-        rgb = sample.convert("RGB")
+        # Flatten transparency onto white, the same way the potrace backend does, so
+        # transparent pixels don't count as black in the color statistics.
+        white = Image.new("RGBA", sample.size, (255, 255, 255, 255))
+        rgb = Image.alpha_composite(white, sample).convert("RGB")
         # Check whether image is effectively monochrome/grayscale
         r, g, b = rgb.split()
         _get = lambda ch: list(ch.get_flattened_data() if hasattr(ch, "get_flattened_data") else ch.getdata())
@@ -71,19 +85,21 @@ def analyze_image_file(
         )
         is_monochrome = (chroma_pixels / total_px) < 0.02
 
-        # Estimate distinct quantized colors (16-level per channel -> 4096 buckets)
+        # Estimate distinct colors: median-cut to at most 64, keep colors covering >= 0.1%
         quant = rgb.quantize(colors=64, method=Image.Quantize.MEDIANCUT)
         q_hist = [c for c in quant.histogram() if c >= max(3, int(total_px * 0.001))]
         estimated_palette_colors = len(q_hist)
 
         # Edge density via FIND_EDGES
         gray = rgb.convert("L")
+        gray_hist = gray.histogram()
+        midtone_ratio = round(sum(gray_hist[40:216]) / total_px, 4)
         edges = gray.filter(ImageFilter.FIND_EDGES)
         edge_mean = ImageStat.Stat(edges).mean[0]
         edge_density = round(edge_mean / 255.0, 4)
 
     # Classify complexity and recommend preset + workflow tier
-    if is_monochrome and estimated_palette_colors <= 6:
+    if is_monochrome and (estimated_palette_colors <= 6 or midtone_ratio < MONO_MIDTONE_MAX):
         complexity = "simple_mono"
         recommended_preset = "icon" if max(width, height) <= 512 else "logo"
         recommended_backend = (
@@ -137,6 +153,7 @@ def analyze_image_file(
         is_monochrome=is_monochrome,
         estimated_palette_colors=estimated_palette_colors,
         edge_density=edge_density,
+        midtone_ratio=midtone_ratio,
         complexity=complexity,
         recommended_preset=recommended_preset,
         recommended_backend=recommended_backend,

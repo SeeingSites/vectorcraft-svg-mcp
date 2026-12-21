@@ -25,6 +25,7 @@ class VectorCraftPipeline:
         self.vectorcraft = VectorCraftMcpBackend(
             cli_path=self.config.vectorcraft_cli_path,
             mode=self.config.vectorcraft_mode,
+            call_timeout=self.config.vectorcraft_timeout_seconds,
         )
         self.vtracer = VTracerBackend()
         self.potrace = PotraceBackend()
@@ -64,10 +65,10 @@ class VectorCraftPipeline:
         )
         return analysis.to_dict()
 
-    def _select_backend(self, requested: str, recommended: str) -> str:
+    def _select_backend(self, requested: str, recommended: str, allow_vectorcraft: bool = True) -> str:
         req = requested.strip().lower()
         if req == "auto":
-            if self.vectorcraft.is_available():
+            if allow_vectorcraft and self.vectorcraft.is_available():
                 return "vectorcraft"
             if recommended == "potrace" and self.potrace.is_available():
                 return "potrace"
@@ -153,14 +154,22 @@ class VectorCraftPipeline:
         )
         resolved_preset = analysis.recommended_preset if preset.strip().lower() == "auto" else preset.strip().lower()
         preset_obj = get_preset(resolved_preset)
+        backend_is_auto = backend.strip().lower() == "auto"
         resolved_backend = self._select_backend(backend, analysis.recommended_backend)
 
         tiers_invoked: list[str] = ["deterministic"]
         llm_notes: list[dict[str, Any]] = []
         overrides: dict[str, Any] = {}
+        warnings: list[str] = []
 
-        # Optional pre-trace parameter tuning from local or frontier LLM
-        if mode_norm in {"local", "hybrid"}:
+        # Model tuning only knows vtracer's parameters, so skip the calls (and any cost)
+        # when another engine will do the tracing.
+        tuning_applies = resolved_backend == "vtracer"
+        if mode_norm != "deterministic" and not tuning_applies:
+            warnings.append(
+                f"Model tuning skipped: it only tunes vtracer, and backend={resolved_backend}."
+            )
+        elif mode_norm in {"local", "hybrid"}:
             advice = self.llm.suggest_params("local", analysis, resolved_preset, preset_obj.vtracer)
             if advice.used:
                 tiers_invoked.append("local")
@@ -175,7 +184,24 @@ class VectorCraftPipeline:
 
         with tempfile.TemporaryDirectory(prefix="vc-pre-") as tmp:
             work_img = self._preprocess_image(src, max_dimension, Path(tmp))
-            result = self._run_backend(resolved_backend, work_img, resolved_preset, overrides)
+            try:
+                result = self._run_backend(resolved_backend, work_img, resolved_preset, overrides)
+            except Exception as exc:
+                if not (backend_is_auto and resolved_backend == "vectorcraft"):
+                    raise
+                # Same choice auto would make with VectorCraft absent.
+                try:
+                    fallback = self._select_backend(
+                        "auto", analysis.recommended_backend, allow_vectorcraft=False
+                    )
+                except RuntimeError:
+                    raise exc from None
+                warnings.append(
+                    f"VectorCraft failed ({exc}); fell back to {fallback}."
+                )
+                resolved_backend = fallback
+                tuning_applies = False  # no model tuning was requested for this engine
+                result = self._run_backend(resolved_backend, work_img, resolved_preset, {})
             svg_text = result.svg
 
             opt_info: dict[str, Any] | None = None
@@ -190,16 +216,41 @@ class VectorCraftPipeline:
                 source_image_path=work_img,
             )
 
-            # Hybrid escalation: only call frontier if score < threshold AND frontier is configured
+            # Hybrid escalation: only call frontier if score < threshold AND frontier is configured.
+            # Without a pixel comparison the score only counts paths, so a paid retry could only
+            # "win" by dropping detail; and the frontier can only tune vtracer.
             escalated = False
-            if mode_norm == "hybrid" and quality["score"] < threshold:
+            below = mode_norm == "hybrid" and quality["score"] < threshold
+            traced_nothing = quality.get("metrics", {}).get("shape_count", 1) == 0
+            if below and traced_nothing:
+                pass  # nothing to refine; the no-shapes warning below explains it
+            elif below and quality.get("pixel_score") is None:
+                detail = quality.get("pixel_error") or "install the 'render' extra and libcairo"
+                warnings.append(
+                    "Quality is below the threshold, but there is no pixel comparison "
+                    f"({detail}), so frontier escalation was skipped."
+                )
+            elif below and not tuning_applies:
+                warnings.append(
+                    f"Quality is below the threshold, but frontier escalation only tunes vtracer "
+                    f"and backend={resolved_backend}, so it was skipped."
+                )
+            elif below:
                 advice = self.llm.critique_and_refine("frontier", analysis, quality, result.params_used)
                 llm_notes.append(advice.to_dict())
+                if not advice.used:
+                    warnings.append(
+                        f"Quality {quality['score']} is below the threshold {threshold}; "
+                        f"frontier escalation did not run: {advice.error}"
+                    )
                 if advice.used and advice.recommended_overrides:
                     tiers_invoked.append("frontier")
                     escalated = True
                     retry_res = self._run_backend(
-                        resolved_backend, work_img, resolved_preset, advice.recommended_overrides
+                        resolved_backend,
+                        work_img,
+                        resolved_preset,
+                        {**overrides, **advice.recommended_overrides},
                     )
                     retry_svg = retry_res.svg
                     retry_opt_info = None
@@ -221,6 +272,10 @@ class VectorCraftPipeline:
         out_svg.write_text(svg_text, encoding="utf-8")
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         final_metrics = inspect_svg(svg_text)
+        if final_metrics.shape_count == 0:
+            warnings.append(
+                "The SVG has no vector shapes (blank or tiny image, or the engine traced nothing)."
+            )
 
         return {
             "ok": True,
@@ -229,6 +284,7 @@ class VectorCraftPipeline:
             "mode_requested": mode_norm,
             "tiers_invoked": tiers_invoked,
             "frontier_escalated": escalated,
+            "quality_threshold": threshold,
             "preset_used": resolved_preset,
             "backend_used": resolved_backend,
             "params_used": result.params_used,
@@ -238,6 +294,7 @@ class VectorCraftPipeline:
             "quality": quality,
             "final_metrics": final_metrics.to_dict(),
             "llm_trace": llm_notes,
+            "warnings": warnings,
             "elapsed_ms": elapsed_ms,
         }
 
@@ -292,6 +349,7 @@ class VectorCraftPipeline:
                     "bytes": res["final_metrics"]["bytes"],
                     "path_count": res["final_metrics"]["path_count"],
                     "quality_score": res["quality"]["score"],
+                    "warnings": res["warnings"],
                 })
             except Exception as exc:
                 failed += 1

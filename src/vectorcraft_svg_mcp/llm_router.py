@@ -13,6 +13,52 @@ from .analyze import ImageAnalysis
 from .config import RuntimeConfig
 
 
+# The only vtracer parameters a model may change, with the integer range it may set.
+# Anything else a model returns (unknown keys, strings, out-of-range numbers) is dropped
+# or clamped, so one malformed reply can never crash or derail a conversion.
+TUNABLE_VTRACER_PARAMS: dict[str, tuple[int, int]] = {
+    "filter_speckle": (1, 16),
+    "color_precision": (3, 8),
+    "layer_difference": (8, 48),
+    "corner_threshold": (30, 90),
+    "path_precision": (1, 4),
+}
+
+_TUNABLE_PROMPT = ", ".join(f"{k} (int {lo}-{hi})" for k, (lo, hi) in TUNABLE_VTRACER_PARAMS.items())
+
+
+def sanitize_overrides(raw: Any) -> tuple[dict[str, int], list[str]]:
+    """Keep only known tunables as clamped ints. Returns (clean, notes about what was changed)."""
+    clean: dict[str, int] = {}
+    notes: list[str] = []
+    if not isinstance(raw, dict):
+        if raw not in (None, {}):
+            notes.append(f"ignored non-object overrides: {type(raw).__name__}")
+        return clean, notes
+    for key, value in raw.items():
+        if key not in TUNABLE_VTRACER_PARAMS:
+            notes.append(f"dropped unknown key {key!r}")
+            continue
+        if isinstance(value, bool):
+            notes.append(f"dropped {key}={value!r} (not a number)")
+            continue
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            notes.append(f"dropped {key}={value!r} (not a number)")
+            continue
+        if num != num or num in (float("inf"), float("-inf")):
+            notes.append(f"dropped {key}={value!r} (not finite)")
+            continue
+        lo, hi = TUNABLE_VTRACER_PARAMS[key]
+        as_int = int(round(num))
+        clamped = max(lo, min(hi, as_int))
+        if clamped != as_int or as_int != num:
+            notes.append(f"clamped {key} from {value!r} to {clamped}")
+        clean[key] = clamped
+    return clean, notes
+
+
 @dataclass
 class LlmAdvice:
     tier: str  # "none" | "local" | "frontier"
@@ -22,6 +68,7 @@ class LlmAdvice:
     critique: str | None = None
     cleaned_svg: str | None = None
     error: str | None = None
+    sanitizer_notes: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -88,8 +135,7 @@ class HybridLlmRouter:
         prompt = (
             "You are an SVG vectorization tuning assistant. Given these image stats and current "
             "vtracer parameters, reply with ONLY a compact JSON object with keys:\n"
-            '  "overrides": {optional subset of filter_speckle (int 1-16), color_precision (int 3-8), '
-            "layer_difference (int 8-48), corner_threshold (int 30-90), path_precision (int 1-4)},\n"
+            f'  "overrides": {{optional subset of {_TUNABLE_PROMPT}}},\n'
             '  "critique": "one short sentence explaining the choice"\n\n'
             f"Image analysis: {json.dumps(analysis.to_dict())}\n"
             f"Preset: {preset_name}\n"
@@ -108,7 +154,7 @@ class HybridLlmRouter:
         prompt = (
             "An image-to-SVG conversion produced a below-threshold quality score. "
             "Reply with ONLY a JSON object with keys:\n"
-            '  "overrides": {subset of filter_speckle, color_precision, layer_difference, corner_threshold, path_precision},\n'
+            f'  "overrides": {{subset of {_TUNABLE_PROMPT}}},\n'
             '  "critique": "brief diagnosis of path bloat or fidelity loss"\n\n'
             f"Image analysis: {json.dumps(analysis.to_dict())}\n"
             f"Quality report: {json.dumps(quality_report)}\n"
@@ -159,15 +205,16 @@ class HybridLlmRouter:
                 body = resp.json()
                 text = body["choices"][0]["message"]["content"]
                 parsed = self._extract_json(text)
-                overrides = parsed.get("overrides", {})
-                if not isinstance(overrides, dict):
-                    overrides = {}
+                if not isinstance(parsed, dict):
+                    raise ValueError("model reply was not a JSON object")
+                overrides, notes = sanitize_overrides(parsed.get("overrides", {}))
                 return LlmAdvice(
                     tier=tier,
                     model=model,
                     used=True,
                     recommended_overrides=overrides,
                     critique=str(parsed.get("critique", "")) or None,
+                    sanitizer_notes=notes or None,
                 )
         except Exception as exc:
             return LlmAdvice(

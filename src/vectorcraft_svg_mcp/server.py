@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import anyio
+
 try:
     from mcp.server.mcpserver import MCPServer as _McpServerClass
 except ImportError:
@@ -26,29 +28,35 @@ mcp = _McpServerClass(
 _pipeline = VectorCraftPipeline()
 
 
+async def _in_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run blocking tracing/HTTP work off the event loop so the server keeps answering
+    pings and cancellations during long conversions and batches."""
+    return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+
+
 @mcp.tool()
-def vectorcraft_status() -> str:
+async def vectorcraft_status() -> str:
     """Check VectorCraft CLI/MCP availability, local vectorizers (vtracer, potrace),
     SVG optimizer (scour), local Ollama/OpenAI-compatible endpoint, and frontier config."""
-    return json.dumps(_pipeline.get_status(), indent=2)
+    return json.dumps(await _in_thread(_pipeline.get_status), indent=2)
 
 
 @mcp.tool()
-def analyze_image(input_path: str) -> str:
+async def analyze_image(input_path: str) -> str:
     """Inspect an image's dimensions, transparency, color count, and edge density,
     and recommend tracing preset, backend, and whether deterministic/local suffices vs frontier."""
-    return json.dumps(_pipeline.analyze(input_path), indent=2)
+    return json.dumps(await _in_thread(_pipeline.analyze, input_path), indent=2)
 
 
 @mcp.tool()
-def convert_image_to_svg(
+async def convert_image_to_svg(
     input_path: str,
     output_path: str = "",
     mode: str = "hybrid",
     preset: str = "auto",
     backend: str = "auto",
     optimize: bool = True,
-    quality_threshold: float = 0.80,
+    quality_threshold: float | None = None,
     max_dimension: int = 1024,
 ) -> str:
     """Convert a raster image (PNG/JPG/WebP/BMP/TIFF) to an optimized SVG.
@@ -61,10 +69,12 @@ def convert_image_to_svg(
         preset: Tracing preset: 'auto' | 'logo' | 'icon' | 'illustration' | 'photo'.
         backend: Engine: 'auto' | 'vectorcraft' | 'vtracer' | 'potrace'.
         optimize: Run scour SVG optimization after vectorization (default True).
-        quality_threshold: Minimum 0..1 quality score before hybrid escalates to frontier.
+        quality_threshold: Minimum 0..1 quality score before hybrid escalates to frontier
+            (defaults to HYBRID_QUALITY_THRESHOLD, 0.80 if unset).
         max_dimension: Resize largest dimension to this cap before tracing (0 to disable).
     """
-    res = _pipeline.convert(
+    res = await _in_thread(
+        _pipeline.convert,
         input_path=input_path,
         output_path=output_path or None,
         mode=mode,
@@ -78,7 +88,7 @@ def convert_image_to_svg(
 
 
 @mcp.tool()
-def optimize_svg(
+async def optimize_svg(
     input_path: str = "",
     svg_content: str = "",
     output_path: str = "",
@@ -101,7 +111,7 @@ def optimize_svg(
     else:
         raise ValueError("Provide either input_path or svg_content.")
 
-    opt = optimize_svg_string(raw_svg, digits=digits)
+    opt = await _in_thread(optimize_svg_string, raw_svg, digits=digits)
     payload: dict[str, Any] = opt.to_dict()
     if target is not None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -113,7 +123,7 @@ def optimize_svg(
 
 
 @mcp.tool()
-def batch_convert(
+async def batch_convert(
     input_dir: str,
     output_dir: str = "",
     mode: str = "hybrid",
@@ -123,7 +133,8 @@ def batch_convert(
     recursive: bool = False,
 ) -> str:
     """Batch-convert all supported raster images in a directory to SVGs and return a summary report."""
-    res = _pipeline.batch_convert(
+    res = await _in_thread(
+        _pipeline.batch_convert,
         input_dir=input_dir,
         output_dir=output_dir or None,
         mode=mode,

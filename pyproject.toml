@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "mcp>=1.6.0",
+    "anyio>=4.0.0",
     "pillow>=10.4.0",
     "vtracer>=0.6.11",
     "scour>=0.38.2",

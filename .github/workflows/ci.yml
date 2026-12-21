@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.11"
+            pins: "'mcp<2' 'vtracer==0.6.11'"   # oldest supported libraries
+          - python: "3.12"
+            pins: ""
+          - python: "3.13"
+            pins: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: System tools (potrace, libcairo)
+        run: sudo apt-get update && sudo apt-get install -y potrace libcairo2
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          printf '%s\n' ${{ matrix.pins }} > constraints.txt
+          python -m pip install -e ".[dev,render]" -c constraints.txt
+      - name: Tests
+        run: python -m pytest -v
+
+  installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install.sh --json gives valid JSON and a passing self-test
+        run: |
+          ./install.sh --json > install.json
+          python -c "import json; d=json.load(open('install.json')); assert d['ok'] and d['selftest_passed'], d; print(json.dumps(d['selftest'], indent=2))"

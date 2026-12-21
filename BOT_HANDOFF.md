@@ -49,6 +49,7 @@ Stdout returns strict JSON (all progress logs go to stderr):
      "optimize": true
    }
    ```
+   Read `warnings` in the result: it reports blank output, skipped escalation and VectorCraft fallbacks.
 4. For folders of assets, call `batch_convert` with `{"input_dir": "...", "output_dir": "...", "mode": "deterministic"}`.
 
 ## 4. Environment Variables (Optional)
@@ -62,7 +63,9 @@ Stdout returns strict JSON (all progress logs go to stderr):
 | `FRONTIER_LLM_BASE_URL` | `https://api.openai.com/v1` | Optional frontier OpenAI-compatible endpoint |
 | `FRONTIER_LLM_MODEL` | `gpt-4.1-mini` | Optional frontier model |
 | `FRONTIER_API_KEY` | *(unset)* | Leave unset to guarantee **$0 frontier API spend** |
-| `HYBRID_QUALITY_THRESHOLD` | `0.80` | Quality score threshold below which `hybrid` escalates to frontier |
+| `HYBRID_QUALITY_THRESHOLD` | `0.80` | Quality score threshold below which `hybrid` escalates to frontier (only when a pixel comparison is available) |
+| `LLM_TIMEOUT_SECONDS` | `30` | Timeout for each local or frontier model call |
+| `VECTORCRAFT_TIMEOUT_SECONDS` | `120` | Timeout for each `vectorcraft-cli mcp` request |
 
 ## 5. Verification Commands
 
