@@ -42,6 +42,31 @@ def detect_pixel_grid(img: Image.Image) -> int:
     return 1
 
 
+# Single-colour artwork on transparency (icons, one-colour logos, white wordmarks) traces
+# best from its alpha channel with potrace, filled with its own colour.
+SINGLE_INK_MAX_STDDEV = 12.0
+SINGLE_INK_MIN_ALPHA = 32
+SINGLE_INK_MIN_SIDE = 20
+TRANSPARENT_MIN_RATIO = 0.005
+
+
+def single_ink_colour(img: Image.Image) -> str | None:
+    """'#rrggbb' when every visible pixel of a partly transparent image is one colour
+    (anti-aliased edges vary only in alpha), else None."""
+    rgba = img.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    total = max(1, rgba.width * rgba.height)
+    if min(rgba.size) < SINGLE_INK_MIN_SIDE or sum(alpha.histogram()[:250]) / total <= TRANSPARENT_MIN_RATIO:
+        return None
+    visible = alpha.point(lambda a: 255 if a >= SINGLE_INK_MIN_ALPHA else 0, mode="L")
+    if visible.getbbox() is None:
+        return None
+    stat = ImageStat.Stat(rgba.convert("RGB"), mask=visible)
+    if max(stat.stddev) > SINGLE_INK_MAX_STDDEV:
+        return None
+    return "#{:02x}{:02x}{:02x}".format(*(int(round(c)) for c in stat.median[:3]))
+
+
 def to_native_pixels(img: Image.Image, grid: int) -> Image.Image:
     """Shrink pixel art made of grid x grid blocks back to one pixel per block."""
     w, h = img.size
@@ -61,6 +86,7 @@ class ImageAnalysis:
     estimated_palette_colors: int
     edge_density: float
     midtone_ratio: float
+    ink_colour: str | None  # set when the image is one colour on transparency
     pixel_grid: int  # k > 1: pixel art made of k x k blocks (see detect_pixel_grid)
     complexity: str  # "pixel_art" | "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
     recommended_preset: str  # "pixel" | "logo" | "icon" | "illustration" | "photo"
@@ -95,6 +121,7 @@ def analyze_image_file(
 
         rgba = img.convert("RGBA")
         pixel_grid = detect_pixel_grid(rgba)
+        ink_colour = single_ink_colour(rgba)
         # Downsample copy for fast, consistent analysis
         sample = rgba.copy()
         sample.thumbnail((256, 256), Image.Resampling.LANCZOS)
@@ -145,6 +172,18 @@ def analyze_image_file(
         reasoning = (
             f"Pixel art ({pixel_grid}x{pixel_grid} blocks of identical pixels); tracing each "
             "native pixel as a square reproduces it exactly."
+        )
+    elif ink_colour is not None:
+        complexity = "simple_mono"
+        recommended_preset = "icon" if max(width, height) <= 512 else "logo"
+        recommended_backend = (
+            "vectorcraft" if vectorcraft_available else ("potrace" if potrace_available else "vtracer")
+        )
+        recommended_mode = "deterministic"
+        frontier_needed = False
+        reasoning = (
+            f"Single-colour artwork ({ink_colour}) on transparency; tracing its outline gives "
+            "clean, compact paths in the artwork's own colour."
         )
     elif is_monochrome and (estimated_palette_colors <= 6 or midtone_ratio < MONO_MIDTONE_MAX):
         complexity = "simple_mono"
@@ -201,6 +240,7 @@ def analyze_image_file(
         estimated_palette_colors=estimated_palette_colors,
         edge_density=edge_density,
         midtone_ratio=midtone_ratio,
+        ink_colour=ink_colour,
         pixel_grid=pixel_grid,
         complexity=complexity,
         recommended_preset=recommended_preset,

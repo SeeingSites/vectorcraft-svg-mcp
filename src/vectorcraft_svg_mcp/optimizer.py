@@ -243,12 +243,43 @@ def _flatten_on_white(img: "Image.Image") -> "Image.Image":
     return Image.alpha_composite(bg, rgba).convert("RGB")
 
 
-def _pixel_similarity(svg_text: str, source_image_path: str | Path, side: int = 256) -> float:
+PIXEL_SCORE_SIDE = 512
+SSIM_WINDOW = 7
+
+
+def _box_mean(a, k: int):
+    """Mean over k x k windows (valid region) via cumulative sums."""
+    import numpy as np  # type: ignore
+
+    c = np.cumsum(np.cumsum(np.pad(a, ((1, 0), (1, 0))), axis=0), axis=1)
+    return (c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]) / float(k * k)
+
+
+def _ssim(x, y) -> float:
+    """Mean structural similarity of two 0..255 luminance arrays (7x7 uniform window)."""
+    k = min(SSIM_WINDOW, x.shape[0], x.shape[1])
+    if k < 2:
+        return 1.0 if abs(float(x.mean()) - float(y.mean())) < 1 else 0.0
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mx, my = _box_mean(x, k), _box_mean(y, k)
+    vx = _box_mean(x * x, k) - mx * mx
+    vy = _box_mean(y * y, k) - my * my
+    cxy = _box_mean(x * y, k) - mx * my
+    s = ((2 * mx * my + c1) * (2 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+    return float(s.mean())
+
+
+def _pixel_similarity(svg_text: str, source_image_path: str | Path, side: int = PIXEL_SCORE_SIDE) -> float:
     """Render the SVG and compare it with the source raster.
 
     Both images are flattened onto white (so a transparent background does not count as
     a difference) and compared at the source's own aspect ratio (so tall or wide images
-    are not letterboxed against a stretched source).
+    are not letterboxed against a stretched source), at up to `side` px on the long side.
+
+    The score is the lower of two checks, because each misses what the other catches:
+    structural similarity (SSIM) of luminance, which drops when small text, faces or thin
+    lines are lost, and mean colour difference, which drops when a gradient is flattened
+    to one colour. Without numpy only the colour difference is used.
     """
     import io
 
@@ -257,9 +288,11 @@ def _pixel_similarity(svg_text: str, source_image_path: str | Path, side: int = 
 
     with Image.open(source_image_path) as src_raw:
         sw, sh = src_raw.size
-        scale = side / max(sw, sh)
+        scale = min(1.0, side / max(sw, sh))
         size = (max(1, round(sw * scale)), max(1, round(sh * scale)))
-        src = _flatten_on_white(src_raw).resize(size, Image.Resampling.LANCZOS)
+        src = _flatten_on_white(src_raw)
+        if src.size != size:
+            src = src.resize(size, Image.Resampling.LANCZOS)
 
     png_bytes = cairosvg.svg2png(
         bytestring=svg_text.encode("utf-8"), output_width=size[0], output_height=size[1]
@@ -271,7 +304,14 @@ def _pixel_similarity(svg_text: str, source_image_path: str | Path, side: int = 
 
     diff = ImageChops.difference(src, ren)
     mae = sum(ImageStat.Stat(diff).mean) / (3.0 * 255.0)
-    return round(max(0.0, min(1.0, 1.0 - mae * 2.2)), 4)
+    colour_score = max(0.0, min(1.0, 1.0 - mae * 2.2))
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        return round(colour_score, 4)
+    lum = lambda im: np.asarray(im.convert("L"), dtype=np.float64)
+    structure = max(0.0, min(1.0, _ssim(lum(src), lum(ren))))
+    return round(min(colour_score, structure), 4)
 
 
 def score_svg_quality(
