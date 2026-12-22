@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from .analyze import analyze_image_file, to_native_pixels
+from .analyze import SOFT_ALPHA_MIN_RATIO, analyze_image_file, to_native_pixels
 from .backends import PotraceBackend, VectorCraftMcpBackend, VTracerBackend
 from .config import RuntimeConfig
 from .llm_router import HybridLlmRouter
@@ -30,6 +31,11 @@ SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff
 GRADIENT_RETRY_MAX_FILLS = 2
 GRADIENT_RETRY_MIN_PALETTE = 16
 POSTERIZE_COLORS = 32
+
+# vtracer draws every shape opaque, so shadows, glows and semi-transparent fills come out
+# solid. Such images are traced once per band of alpha values and each band is drawn at
+# its mean opacity.
+ALPHA_BAND_EDGES = (16, 72, 128, 184, 240, 256)
 
 
 class VectorCraftPipeline:
@@ -136,6 +142,49 @@ class VectorCraftPipeline:
             out = tmp_dir / f"{img_path.stem}_posterized.png"
             flat.save(out, format="PNG")
             return out
+
+    def _trace_alpha_bands(
+        self, img_path: Path, preset_name: str, overrides: dict[str, Any], tmp_dir: Path
+    ):
+        """Trace each band of alpha values separately with vtracer and stack the bands,
+        lowest opacity first, each in a group at the band's mean opacity."""
+        with Image.open(img_path) as img:
+            rgba = img.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        hist = alpha.histogram()
+        parts: list[str] = []
+        first = None
+        for lo, hi in zip(ALPHA_BAND_EDGES[:-1], ALPHA_BAND_EDGES[1:]):
+            count = sum(hist[lo:hi])
+            if count < 4:
+                continue
+            mean = sum(v * hist[v] for v in range(lo, hi)) / count
+            mask = alpha.point(lambda a, lo=lo, hi=hi: 255 if lo <= a < hi else 0, mode="L")
+            band = rgba.copy()
+            band.putalpha(mask)
+            band_path = tmp_dir / f"{img_path.stem}_alpha{lo}.png"
+            band.save(band_path, format="PNG")
+            res = self.vtracer.convert(band_path, get_preset(preset_name).vtracer, overrides)
+            first = first or res
+            inner = re.sub(r"^.*?<svg\b[^>]*>", "", res.svg, count=1, flags=re.S)
+            inner = inner.rsplit("</svg>", 1)[0]
+            if hi >= 256:
+                parts.append(inner)
+            else:
+                parts.append(f'<g opacity="{mean / 255:.3f}">{inner}</g>')
+        if first is None:
+            return None
+        w, h = rgba.size
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="{w}" height="{h}" '
+            f'viewBox="0 0 {w} {h}">' + "".join(parts) + "</svg>"
+        )
+        first.svg = svg
+        first.notes.append(
+            "Soft transparency (shadows, glows, see-through fills) was traced in "
+            f"{len(parts)} opacity bands."
+        )
+        return first
 
     def _run_backend(self, backend_name: str, img_path: Path, preset_name: str, overrides: dict[str, Any] | None = None):
         preset = get_preset(preset_name)
@@ -249,8 +298,19 @@ class VectorCraftPipeline:
                 tuning_applies = False  # no model tuning was requested for this engine
                 result = self._run_backend(resolved_backend, work_img, resolved_preset, {})
 
+            banded = False
             if (
                 resolved_backend == "vtracer"
+                and resolved_preset != "pixel"
+                and analysis.soft_alpha >= SOFT_ALPHA_MIN_RATIO
+            ):
+                bands = self._trace_alpha_bands(work_img, resolved_preset, overrides, Path(tmp))
+                if bands is not None:
+                    result, banded = bands, True
+
+            if (
+                not banded
+                and resolved_backend == "vtracer"
                 and resolved_preset != "pixel"
                 and analysis.estimated_palette_colors >= GRADIENT_RETRY_MIN_PALETTE
                 and count_fill_colors(result.svg) <= GRADIENT_RETRY_MAX_FILLS
@@ -310,12 +370,12 @@ class VectorCraftPipeline:
                 if advice.used and advice.recommended_overrides:
                     tiers_invoked.append("frontier")
                     escalated = True
-                    retry_res = self._run_backend(
-                        resolved_backend,
-                        work_img,
-                        resolved_preset,
-                        {**overrides, **advice.recommended_overrides},
-                    )
+                    retry_overrides = {**overrides, **advice.recommended_overrides}
+                    retry_res = (
+                        self._trace_alpha_bands(work_img, resolved_preset, retry_overrides, Path(tmp))
+                        if banded
+                        else None
+                    ) or self._run_backend(resolved_backend, work_img, resolved_preset, retry_overrides)
                     retry_svg = set_intrinsic_size(retry_res.svg, analysis.width, analysis.height)
                     retry_opt_info = None
                     if optimize:

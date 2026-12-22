@@ -48,12 +48,22 @@ and colour difference at up to 512 px: correlation with an independent SSIM at f
 went from 0.43 to 0.95, with no image scored under 0.8 whose SSIM was 0.9 or more. Hybrid
 mode with a frontier key will escalate a few more images (18 of 193 under 0.80, was 14).
 
+## Soft transparency (third round)
+
+Images where at least 10% of the visible pixels are partly transparent (drop shadows,
+glows, see-through fills, soft-edged sprites) are traced once per band of alpha values
+(16-71, 72-127, 128-183, 184-239, 240-255), each band drawn at its mean opacity.
+Soft-transparency images 0.653 → 0.924 SSIM (colour error 19.4 → 1.4, opaque-area overlap
+0.63 → 0.99); game sprite sheets 0.716 → 0.866. 11 images better; one sprite sheet 0.831 →
+0.818 on white but better on black and in alpha. Median over all images 0.947 → 0.948;
+images under 0.8 SSIM 26 → 19.
+
 ## What still loses detail
 
 - **Small text** (under ~16 px) is kept as blobs, not letters. Tracing cannot do better;
   OCR to `<text>` would.
-- **Soft transparency** (drop shadows, glows, semi-transparent fills) becomes opaque or
-  disappears: vtracer has no alpha output.
+- **Soft transparency** comes back in five opacity steps, so a smooth shadow shows faint
+  rings up close.
 - **Pixel art at its native size** (one pixel per cell, e.g. a 16 px sprite) and sprite
   sheets of tiny anti-aliased sprites still blur; only up-scaled pixel art is detected.
 - **Tiny multi-colour icons** (24–64 px) lose thin strokes: there are too few pixels to
