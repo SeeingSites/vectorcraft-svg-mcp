@@ -9,14 +9,27 @@ from typing import Any
 
 from PIL import Image
 
-from .analyze import analyze_image_file
+from .analyze import analyze_image_file, to_native_pixels
 from .backends import PotraceBackend, VectorCraftMcpBackend, VTracerBackend
 from .config import RuntimeConfig
 from .llm_router import HybridLlmRouter
-from .optimizer import inspect_svg, optimize_svg_string, score_svg_quality, set_intrinsic_size
+from .optimizer import (
+    count_fill_colors,
+    inspect_svg,
+    optimize_svg_string,
+    score_svg_quality,
+    set_intrinsic_size,
+    set_root_attribute,
+)
 from .presets import get_preset
 
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+# vtracer merges a smooth gradient into one flat colour. When a many-colour image comes
+# back with this few fill colours, it is traced again from a posterized copy.
+GRADIENT_RETRY_MAX_FILLS = 2
+GRADIENT_RETRY_MIN_PALETTE = 16
+POSTERIZE_COLORS = 32
 
 
 class VectorCraftPipeline:
@@ -106,6 +119,24 @@ class VectorCraftPipeline:
             resized.save(out, format="PNG")
             return out
 
+    def _native_pixels(self, src: Path, grid: int, tmp_dir: Path) -> Path:
+        with Image.open(src) as img:
+            out = tmp_dir / f"{src.stem}_native.png"
+            to_native_pixels(img, grid).save(out, format="PNG")
+            return out
+
+    def _posterize(self, img_path: Path, tmp_dir: Path, colors: int = POSTERIZE_COLORS) -> Path:
+        """Copy of the image reduced to `colors` flat colours (alpha kept), no dithering."""
+        with Image.open(img_path) as img:
+            rgba = img.convert("RGBA")
+            flat = rgba.convert("RGB").quantize(
+                colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE
+            ).convert("RGBA")
+            flat.putalpha(rgba.getchannel("A"))
+            out = tmp_dir / f"{img_path.stem}_posterized.png"
+            flat.save(out, format="PNG")
+            return out
+
     def _run_backend(self, backend_name: str, img_path: Path, preset_name: str, overrides: dict[str, Any] | None = None):
         preset = get_preset(preset_name)
         if backend_name == "vectorcraft":
@@ -164,8 +195,11 @@ class VectorCraftPipeline:
 
         # Model tuning only knows vtracer's parameters, so skip the calls (and any cost)
         # when another engine will do the tracing.
-        tuning_applies = resolved_backend == "vtracer"
-        if mode_norm != "deterministic" and not tuning_applies:
+        # Pixel art is traced exactly at its native resolution; there is nothing to tune.
+        tuning_applies = resolved_backend == "vtracer" and resolved_preset != "pixel"
+        if resolved_preset == "pixel":
+            pass
+        elif mode_norm != "deterministic" and not tuning_applies:
             warnings.append(
                 f"Model tuning skipped: it only tunes vtracer, and backend={resolved_backend}."
             )
@@ -187,7 +221,15 @@ class VectorCraftPipeline:
             llm_notes.append(advice.to_dict())
 
         with tempfile.TemporaryDirectory(prefix="vc-pre-") as tmp:
-            work_img = self._preprocess_image(src, max_dimension, Path(tmp))
+            pixel_native = (
+                resolved_preset == "pixel"
+                and resolved_backend == "vtracer"
+                and analysis.pixel_grid > 1
+            )
+            if pixel_native:
+                work_img = self._native_pixels(src, analysis.pixel_grid, Path(tmp))
+            else:
+                work_img = self._preprocess_image(src, max_dimension, Path(tmp))
             try:
                 result = self._run_backend(resolved_backend, work_img, resolved_preset, overrides)
             except Exception as exc:
@@ -206,7 +248,24 @@ class VectorCraftPipeline:
                 resolved_backend = fallback
                 tuning_applies = False  # no model tuning was requested for this engine
                 result = self._run_backend(resolved_backend, work_img, resolved_preset, {})
+
+            if (
+                resolved_backend == "vtracer"
+                and resolved_preset != "pixel"
+                and analysis.estimated_palette_colors >= GRADIENT_RETRY_MIN_PALETTE
+                and count_fill_colors(result.svg) <= GRADIENT_RETRY_MAX_FILLS
+            ):
+                posterized = self._posterize(work_img, Path(tmp))
+                retry = self._run_backend(resolved_backend, posterized, resolved_preset, overrides)
+                if count_fill_colors(retry.svg) > count_fill_colors(result.svg):
+                    retry.notes.append(
+                        f"Smooth colour gradients traced to a single colour, so the image was "
+                        f"traced again from a {POSTERIZE_COLORS}-colour copy (stepped bands)."
+                    )
+                    result = retry
             svg_text = set_intrinsic_size(result.svg, analysis.width, analysis.height)
+            if resolved_preset == "pixel":
+                svg_text = set_root_attribute(svg_text, "shape-rendering", "crispEdges")
 
             opt_info: dict[str, Any] | None = None
             if optimize:
@@ -227,8 +286,8 @@ class VectorCraftPipeline:
             frontier_retry_kept = False
             below = mode_norm == "hybrid" and quality["score"] < threshold
             traced_nothing = quality.get("metrics", {}).get("shape_count", 1) == 0
-            if below and traced_nothing:
-                pass  # nothing to refine; the no-shapes warning below explains it
+            if below and (traced_nothing or resolved_preset == "pixel"):
+                pass  # nothing to refine (blank, or pixel art traced cell by cell)
             elif below and quality.get("pixel_score") is None:
                 detail = quality.get("pixel_error") or "install the 'render' extra and libcairo"
                 warnings.append(

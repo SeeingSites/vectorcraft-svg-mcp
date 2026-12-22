@@ -22,7 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cv.add_argument("input_path")
     p_cv.add_argument("-o", "--output", dest="output_path", default=None)
     p_cv.add_argument("--mode", default="hybrid", choices=["deterministic", "local", "hybrid", "frontier"])
-    p_cv.add_argument("--preset", default="auto", choices=["auto", "logo", "icon", "illustration", "photo"])
+    p_cv.add_argument("--preset", default="auto", choices=["auto", "logo", "icon", "illustration", "photo", "pixel"])
     p_cv.add_argument("--backend", default="auto", choices=["auto", "vectorcraft", "vtracer", "potrace"])
     p_cv.add_argument("--no-optimize", action="store_true")
 

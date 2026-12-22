@@ -18,7 +18,7 @@ Input Image (PNG / JPG / WebP / BMP / TIFF)
    │
    ▼
 [1. analyze_image]  ──► Dimensions, alpha, palette colors, edge density
-   │                    Recommends preset (logo/icon/illustration/photo),
+   │                    Recommends preset (logo/icon/illustration/photo/pixel),
    │                    backend (vectorcraft/vtracer/potrace), and tier
    ▼
 [2. Parameter Tuning (optional)]
@@ -119,7 +119,9 @@ If you want to run `storytold/vectorcraft`'s full Rust engine behind the `vector
 .venv/bin/python benchmarks/roundtrip.py --images ./my-logos --modes deterministic,local
 ```
 
-CI runs it with `--min-ssim 0.7` as a regression gate. Typical results (vtracer, deterministic): flat logos, icons and text 0.98–0.99 SSIM; line art 0.96; flat illustrations 0.96; smooth gradients 0.92 SSIM but ~12 dB PSNR (tracing flattens gradients into bands); noisy photos 0.77. potrace is monochrome, so use it only for black-and-white art, where it matches vtracer with far fewer paths.
+CI runs it with `--min-ssim 0.7` as a regression gate. potrace is monochrome, so use it only for single-colour art, where it matches vtracer with far fewer paths.
+
+[benchmarks/README.md](benchmarks/README.md) has results on 193 real and generated images by image type, and what each kind of image loses.
 
 ## Running Tests
 
