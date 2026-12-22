@@ -182,3 +182,66 @@ def test_root_size_is_written_without_exponents() -> None:
     assert plain_root_numbers('<svg width="2.5e2" height="1E3" viewBox="0 0 2.5e2 1e3">') == (
         '<svg width="250" height="1000" viewBox="0 0 250 1000">'
     )
+
+
+# --- single-colour logos and icons on transparency ------------------------------------
+
+
+def _teal_mark(size: int) -> Image.Image:
+    big = Image.new("RGBA", (size * 8, size * 8), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    s = size * 8
+    d.polygon([(s // 2, 0), (s, s // 2), (s // 2, s), (0, s // 2)], fill=(0, 140, 153, 255))
+    d.ellipse((s * 3 // 8, s * 3 // 8, s * 5 // 8, s * 5 // 8), fill=(0, 0, 0, 0))
+    return big.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def test_single_colour_detection() -> None:
+    from vectorcraft_svg_mcp.analyze import single_ink_colour
+
+    assert single_ink_colour(_teal_mark(64)) == "#008c99"
+    two = _teal_mark(64)
+    ImageDraw.Draw(two).rectangle((0, 0, 20, 20), fill=(255, 200, 0, 255))
+    assert single_ink_colour(two) is None  # two colours
+    assert single_ink_colour(_teal_mark(64).convert("RGB")) is None  # no transparency
+    shadow = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).ellipse((10, 10, 54, 54), fill=(0, 0, 0, 90))
+    ImageDraw.Draw(shadow).ellipse((20, 20, 44, 44), fill=(255, 220, 0, 255))
+    assert single_ink_colour(shadow) is None  # soft shadow in another colour
+
+
+@needs_potrace
+@needs_cairo
+def test_small_single_colour_logo_is_traced_in_its_colour(tmp_path: Path) -> None:
+    img = _teal_mark(64)
+    img.save(tmp_path / "mark.png")
+    res = VectorCraftPipeline().convert(tmp_path / "mark.png", tmp_path / "mark.svg", mode="hybrid")
+    assert res["backend_used"] == "potrace", res["analysis"]["reasoning"]
+    assert "#008c99" in (tmp_path / "mark.svg").read_text().lower()
+    ren = _render(tmp_path / "mark.svg", img.size)
+    assert _mean_abs_diff(_on(img, (255, 255, 255)), _on(ren, (255, 255, 255))) < 4
+    assert _mean_abs_diff(_on(img, (0, 0, 0)), _on(ren, (0, 0, 0))) < 4
+
+
+# --- quality score ---------------------------------------------------------------------
+
+
+@needs_cairo
+def test_quality_score_catches_lost_text_and_flattened_gradients(tmp_path: Path) -> None:
+    pytest.importorskip("numpy")
+    from vectorcraft_svg_mcp.optimizer import score_svg_quality
+
+    text = Image.new("RGB", (600, 200), (252, 249, 240))
+    d = ImageDraw.Draw(text)
+    for i in range(6):
+        d.text((10, 8 + i * 30), "Lorem ipsum dolor sit amet, consectetur adipiscing elit.", fill=(30, 30, 30), font=_font(16))
+    text.save(tmp_path / "text.png")
+    background_only = '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200"><rect width="600" height="200" fill="#fcf9f0"/></svg>'
+    assert score_svg_quality(background_only, source_image_path=tmp_path / "text.png")["pixel_score"] < 0.75
+
+    w, h = 400, 200
+    grad = Image.new("RGB", (w, h))
+    grad.putdata([(int(255 - 215 * x / w), 80, int(58 + 142 * x / w)) for _ in range(h) for x in range(w)])
+    grad.save(tmp_path / "grad.png")
+    flat = '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="400" height="200" fill="#94507f"/></svg>'
+    assert score_svg_quality(flat, source_image_path=tmp_path / "grad.png")["pixel_score"] < 0.75

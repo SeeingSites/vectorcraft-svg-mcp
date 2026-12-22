@@ -34,6 +34,20 @@ gradient retry and alpha-aware potrace from the `accuracy-fixes` branch. Nothing
 timed out. The slowest image (a 1000 px deep-sky photo) took 30 s after the change, 7 s
 before.
 
+## Single-colour artwork and the quality score (second round)
+
+Single-colour logos and icons on a transparent background now trace with potrace from
+their alpha channel, in their own colour, instead of vtracer. On the same 193 images:
+flat icons 0.948 → 0.982 SSIM, logos 0.955 → 0.971, opaque-area overlap for logos
+0.959 → 0.996, 17 images better and none worse (64 px brand marks 0.66 → 0.97).
+Median over all images 0.942 → 0.947.
+
+The built-in pixel score used mean pixel difference at 256 px, which rated 12 images 0.85+
+whose SSIM was under 0.8 (lost text, mushy faces). It is now the lower of luminance SSIM
+and colour difference at up to 512 px: correlation with an independent SSIM at full size
+went from 0.43 to 0.95, with no image scored under 0.8 whose SSIM was 0.9 or more. Hybrid
+mode with a frontier key will escalate a few more images (18 of 193 under 0.80, was 14).
+
 ## What still loses detail
 
 - **Small text** (under ~16 px) is kept as blobs, not letters. Tracing cannot do better;
@@ -42,7 +56,6 @@ before.
   disappears: vtracer has no alpha output.
 - **Pixel art at its native size** (one pixel per cell, e.g. a 16 px sprite) and sprite
   sheets of tiny anti-aliased sprites still blur; only up-scaled pixel art is detected.
-- **Tiny icons** (24–64 px) lose thin strokes: there are too few pixels to trace.
+- **Tiny multi-colour icons** (24–64 px) lose thin strokes: there are too few pixels to
+  trace. Single-colour ones now trace well.
 - **Dithered and halftone images** do not vectorize.
-- The built-in quality score (mean pixel difference at 256 px) rates many of these 0.85+
-  while SSIM is under 0.8, so hybrid mode rarely escalates where it would help.
