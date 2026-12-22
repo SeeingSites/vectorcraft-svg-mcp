@@ -245,3 +245,42 @@ def test_quality_score_catches_lost_text_and_flattened_gradients(tmp_path: Path)
     grad.save(tmp_path / "grad.png")
     flat = '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="400" height="200" fill="#94507f"/></svg>'
     assert score_svg_quality(flat, source_image_path=tmp_path / "grad.png")["pixel_score"] < 0.75
+
+
+# --- soft transparency -----------------------------------------------------------------
+
+
+def _card_with_shadow() -> Image.Image:
+    from PIL import ImageFilter
+
+    img = Image.new("RGBA", (400, 260), (0, 0, 0, 0))
+    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle((50, 60, 360, 220), 30, fill=(0, 0, 0, 140))
+    img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(14)))
+    ImageDraw.Draw(img).rounded_rectangle((40, 40, 350, 200), 30, fill=(250, 120, 40, 255))
+    return img
+
+
+@needs_cairo
+def test_soft_shadow_keeps_its_transparency(tmp_path: Path) -> None:
+    img = _card_with_shadow()
+    img.save(tmp_path / "card.png")
+    res = VectorCraftPipeline().convert(tmp_path / "card.png", tmp_path / "card.svg", mode="deterministic")
+    assert any("opacity bands" in n for n in res["notes"]), res["notes"]
+    assert 'opacity="' in (tmp_path / "card.svg").read_text()
+    ren = _render(tmp_path / "card.svg", img.size)
+    # Was ~35 grey levels off on white (the shadow came out solid black).
+    assert _mean_abs_diff(_on(img, (255, 255, 255)), _on(ren, (255, 255, 255))) < 6
+    assert _mean_abs_diff(img.getchannel("A").convert("RGB"), ren.getchannel("A").convert("RGB")) < 8
+
+
+def test_crisp_edged_logo_is_not_traced_in_bands(tmp_path: Path) -> None:
+    from vectorcraft_svg_mcp.analyze import SOFT_ALPHA_MIN_RATIO, soft_alpha_ratio
+
+    big = Image.new("RGBA", (1600, 1600), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    d.ellipse((100, 100, 1500, 1500), fill=(30, 90, 200, 255))
+    d.rectangle((600, 300, 1000, 1300), fill=(255, 200, 0, 255))
+    logo = big.resize((200, 200), Image.Resampling.LANCZOS)  # anti-aliased edges only
+    assert soft_alpha_ratio(logo) < SOFT_ALPHA_MIN_RATIO
+    assert soft_alpha_ratio(_card_with_shadow()) >= SOFT_ALPHA_MIN_RATIO

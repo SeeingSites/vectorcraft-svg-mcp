@@ -67,6 +67,17 @@ def single_ink_colour(img: Image.Image) -> str | None:
     return "#{:02x}{:02x}{:02x}".format(*(int(round(c)) for c in stat.median[:3]))
 
 
+# Share of visible pixels (alpha >= 16) that are partly transparent. Anti-aliased edges
+# stay well under this; drop shadows, glows and semi-transparent fills go over it.
+SOFT_ALPHA_MIN_RATIO = 0.10
+
+
+def soft_alpha_ratio(img: Image.Image) -> float:
+    hist = img.convert("RGBA").getchannel("A").histogram()
+    visible = sum(hist[16:])
+    return round(sum(hist[16:240]) / visible, 4) if visible else 0.0
+
+
 def to_native_pixels(img: Image.Image, grid: int) -> Image.Image:
     """Shrink pixel art made of grid x grid blocks back to one pixel per block."""
     w, h = img.size
@@ -87,6 +98,7 @@ class ImageAnalysis:
     edge_density: float
     midtone_ratio: float
     ink_colour: str | None  # set when the image is one colour on transparency
+    soft_alpha: float  # share of visible pixels that are partly transparent
     pixel_grid: int  # k > 1: pixel art made of k x k blocks (see detect_pixel_grid)
     complexity: str  # "pixel_art" | "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
     recommended_preset: str  # "pixel" | "logo" | "icon" | "illustration" | "photo"
@@ -122,6 +134,7 @@ def analyze_image_file(
         rgba = img.convert("RGBA")
         pixel_grid = detect_pixel_grid(rgba)
         ink_colour = single_ink_colour(rgba)
+        soft_alpha = soft_alpha_ratio(rgba)
         # Downsample copy for fast, consistent analysis
         sample = rgba.copy()
         sample.thumbnail((256, 256), Image.Resampling.LANCZOS)
@@ -241,6 +254,7 @@ def analyze_image_file(
         edge_density=edge_density,
         midtone_ratio=midtone_ratio,
         ink_colour=ink_colour,
+        soft_alpha=soft_alpha,
         pixel_grid=pixel_grid,
         complexity=complexity,
         recommended_preset=recommended_preset,
