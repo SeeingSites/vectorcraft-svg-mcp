@@ -66,7 +66,7 @@ async def convert_image_to_svg(
         output_path: Optional output .svg path (defaults to input stem + .svg).
         mode: Workflow tier: 'deterministic' ($0), 'local' (local LLM tuning, $0),
               'hybrid' (local first, frontier only if quality < threshold), or 'frontier'.
-        preset: Tracing preset: 'auto' | 'logo' | 'icon' | 'illustration' | 'photo'.
+        preset: Tracing preset: 'auto' | 'logo' | 'icon' | 'illustration' | 'photo' | 'pixel'.
         backend: Engine: 'auto' | 'vectorcraft' | 'vtracer' | 'potrace'.
         optimize: Run scour SVG optimization after vectorization (default True).
         quality_threshold: Minimum 0..1 quality score before hybrid escalates to frontier

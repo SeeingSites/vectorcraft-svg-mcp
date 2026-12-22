@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from math import gcd
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,40 @@ from PIL import Image, ImageFilter, ImageStat, UnidentifiedImageError
 # Share of pixels (after flattening onto white) whose gray level is a mid-tone.
 # Anti-aliased black-on-white art sits well under this; photos and color art sit well above.
 MONO_MIDTONE_MAX = 0.12
+
+# Pixel art is traced at its native resolution; past this size it is ordinary artwork.
+PIXEL_ART_MAX_NATIVE = 256
+PIXEL_ART_MAX_COLORS = 64
+PIXEL_ART_MIN_NATIVE = 4
+
+
+def detect_pixel_grid(img: Image.Image) -> int:
+    """Return k > 1 when the image is made entirely of k x k blocks of identical pixels
+    (pixel art scaled up with nearest-neighbour), else 1. Exact, so photos and
+    anti-aliased art never match."""
+    w, h = img.size
+    g = gcd(w, h)
+    if g < 2 or max(w, h) // g > PIXEL_ART_MAX_NATIVE * 64:
+        return 1
+    rgba = img.convert("RGBA")
+    colors = rgba.getcolors(PIXEL_ART_MAX_COLORS)
+    if colors is None or len(colors) < 2:
+        return 1  # more colours than pixel art uses, or a blank image
+    for k in sorted((d for d in range(2, min(g, 64) + 1) if g % d == 0), reverse=True):
+        if min(w, h) // k < PIXEL_ART_MIN_NATIVE:
+            continue
+        if max(w, h) // k > PIXEL_ART_MAX_NATIVE:
+            break
+        small = rgba.resize((w // k, h // k), Image.Resampling.NEAREST)
+        if small.resize((w, h), Image.Resampling.NEAREST).tobytes() == rgba.tobytes():
+            return k
+    return 1
+
+
+def to_native_pixels(img: Image.Image, grid: int) -> Image.Image:
+    """Shrink pixel art made of grid x grid blocks back to one pixel per block."""
+    w, h = img.size
+    return img.convert("RGBA").resize((w // grid, h // grid), Image.Resampling.NEAREST)
 
 
 @dataclass
@@ -26,8 +61,9 @@ class ImageAnalysis:
     estimated_palette_colors: int
     edge_density: float
     midtone_ratio: float
-    complexity: str  # "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
-    recommended_preset: str  # "logo" | "icon" | "illustration" | "photo"
+    pixel_grid: int  # k > 1: pixel art made of k x k blocks (see detect_pixel_grid)
+    complexity: str  # "pixel_art" | "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
+    recommended_preset: str  # "pixel" | "logo" | "icon" | "illustration" | "photo"
     recommended_backend: str  # "vectorcraft" | "vtracer" | "potrace"
     recommended_mode: str  # "deterministic" | "local" | "hybrid"
     frontier_needed: bool
@@ -58,6 +94,7 @@ def analyze_image_file(
         mode = img.mode
 
         rgba = img.convert("RGBA")
+        pixel_grid = detect_pixel_grid(rgba)
         # Downsample copy for fast, consistent analysis
         sample = rgba.copy()
         sample.thumbnail((256, 256), Image.Resampling.LANCZOS)
@@ -99,7 +136,17 @@ def analyze_image_file(
         edge_density = round(edge_mean / 255.0, 4)
 
     # Classify complexity and recommend preset + workflow tier
-    if is_monochrome and (estimated_palette_colors <= 6 or midtone_ratio < MONO_MIDTONE_MAX):
+    if pixel_grid > 1:
+        complexity = "pixel_art"
+        recommended_preset = "pixel"
+        recommended_backend = "vectorcraft" if vectorcraft_available else "vtracer"
+        recommended_mode = "deterministic"
+        frontier_needed = False
+        reasoning = (
+            f"Pixel art ({pixel_grid}x{pixel_grid} blocks of identical pixels); tracing each "
+            "native pixel as a square reproduces it exactly."
+        )
+    elif is_monochrome and (estimated_palette_colors <= 6 or midtone_ratio < MONO_MIDTONE_MAX):
         complexity = "simple_mono"
         recommended_preset = "icon" if max(width, height) <= 512 else "logo"
         recommended_backend = (
@@ -154,6 +201,7 @@ def analyze_image_file(
         estimated_palette_colors=estimated_palette_colors,
         edge_density=edge_density,
         midtone_ratio=midtone_ratio,
+        pixel_grid=pixel_grid,
         complexity=complexity,
         recommended_preset=recommended_preset,
         recommended_backend=recommended_backend,

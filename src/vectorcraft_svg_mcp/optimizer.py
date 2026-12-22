@@ -130,10 +130,56 @@ def set_intrinsic_size(svg_text: str, width: int, height: int) -> str:
     return svg_text[: match.start()] + tag + svg_text[match.end():]
 
 
+def set_root_attribute(svg_text: str, name: str, value: str) -> str:
+    """Set (or replace) one attribute on the root <svg> element."""
+    match = re.search(r"<svg\b[^>]*>", svg_text)
+    if not match:
+        return svg_text
+    tag = match.group(0)
+    pattern = rf'(\s){re.escape(name)}\s*=\s*(["\'])[^"\']*\2'
+    if re.search(pattern, tag):
+        tag = re.sub(pattern, lambda m: f'{m.group(1)}{name}="{value}"', tag, count=1)
+    else:
+        tag = tag[:4] + f' {name}="{value}"' + tag[4:]
+    return svg_text[: match.start()] + tag + svg_text[match.end():]
+
+
+def _plain_number(token: str) -> str:
+    """'1e3' -> '1000', '2.5e2' -> '250': scour writes exponents, which some SVG consumers
+    (older design tools, some parsers) reject in width/height/viewBox."""
+    try:
+        value = float(token)
+    except ValueError:
+        return token
+    text = f"{value:.6f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+def plain_root_numbers(svg_text: str) -> str:
+    """Write the root element's width, height and viewBox without exponent notation."""
+    match = re.search(r"<svg\b[^>]*>", svg_text)
+    if not match or not re.search(r"\d[eE][+-]?\d", match.group(0)):
+        return svg_text
+    tag = match.group(0)
+
+    def fix(m: re.Match) -> str:
+        name, quote, value = m.group(1), m.group(2), m.group(3)
+        value = re.sub(r"-?\d*\.?\d+[eE][+-]?\d+", lambda n: _plain_number(n.group(0)), value)
+        return f"{name}={quote}{value}{quote}"
+
+    tag = re.sub(r'\b(width|height|viewBox)=(["\'])([^"\']*)\2', fix, tag)
+    return svg_text[: match.start()] + tag + svg_text[match.end():]
+
+
+def count_fill_colors(svg_text: str) -> int:
+    """Number of distinct fill colours used by the drawing."""
+    return len({c.lower() for c in re.findall(r'fill\s*[=:]\s*["\']?\s*(#[0-9a-fA-F]{3,8}|rgb\([^)]*\))', svg_text)})
+
+
 def _coordinate_extent(metrics: SvgMetrics) -> float:
     """Largest coordinate magnitude the document is drawn in (viewBox, else width/height)."""
     for raw in (metrics.view_box, f"{metrics.width or ''} {metrics.height or ''}"):
-        nums = [abs(float(n)) for n in re.findall(r"-?[0-9]+(?:\.[0-9]+)?", raw or "")]
+        nums = [abs(float(n)) for n in re.findall(r"-?[0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?", raw or "")]
         if nums:
             return max(nums)
     return 10000.0
@@ -169,7 +215,7 @@ def optimize_svg_string(svg_text: str, digits: int = 3) -> OptimizeResult:
     options.simple_colors = True
     options.group_collapse = True
 
-    optimized = scour.scourString(normalized, options=options)
+    optimized = plain_root_numbers(scour.scourString(normalized, options=options))
     after = inspect_svg(optimized)
 
     # Keep original if scour somehow expanded or broke XML

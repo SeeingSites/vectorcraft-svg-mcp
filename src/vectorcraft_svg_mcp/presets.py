@@ -83,14 +83,17 @@ PRESETS: dict[str, TracePreset] = {
     ),
     "photo": TracePreset(
         name="photo",
-        description="High-color posterized vectorization for photographs or complex gradients.",
+        description="High-color posterized vectorization for photographs, screenshots and complex art.",
+        # Small speckle filter and fine colour steps keep text, faces and fine detail.
+        # Measured on 57 photo/screenshot images (benchmarks/README.md): +0.04 SSIM median,
+        # +0.13 on photos and +0.09 on text screenshots, at ~2x file size.
         vtracer={
             "colormode": "color",
             "hierarchical": "stacked",
             "mode": "spline",
-            "filter_speckle": 10,
-            "color_precision": 6,
-            "layer_difference": 16,
+            "filter_speckle": 2,
+            "color_precision": 8,
+            "layer_difference": 12,
             "corner_threshold": 70,
             "length_threshold": 5.0,
             "max_iterations": 10,
@@ -101,6 +104,30 @@ PRESETS: dict[str, TracePreset] = {
         vectorcraft={"preset": "photo", "colors": 32, "noise": 12},
         scour_digits=2,
         max_recommended_paths=2500,
+    ),
+    "pixel": TracePreset(
+        name="pixel",
+        description=(
+            "Pixel art: traced cell by cell at its native resolution, so every pixel stays "
+            "a crisp square (used when an image is made of uniform blocks of pixels)."
+        ),
+        vtracer={
+            "colormode": "color",
+            "hierarchical": "stacked",
+            "mode": "none",
+            "filter_speckle": 0,
+            "color_precision": 8,
+            "layer_difference": 0,
+            "corner_threshold": 60,
+            "length_threshold": 4.0,
+            "max_iterations": 10,
+            "splice_threshold": 45,
+            "path_precision": 0,
+        },
+        potrace={"turdsize": 0, "alphamax": 0.0, "opttolerance": 0.0},
+        vectorcraft={"preset": "logo", "colors": 32, "noise": 0},
+        scour_digits=0,
+        max_recommended_paths=4000,
     ),
 }
 
