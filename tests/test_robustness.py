@@ -266,3 +266,25 @@ def test_unreachable_local_model_is_reported(tmp_path: Path) -> None:
     res = VectorCraftPipeline().convert(src, tmp_path / "b.svg", mode="local", backend="vtracer")
     assert res["tiers_invoked"] == ["deterministic"]
     assert any("Local model tuning did not run" in w for w in res["warnings"])
+
+
+def test_svg_keeps_the_source_pixel_size(tmp_path: Path) -> None:
+    # Large images are traced on a downscaled copy; the SVG must still be the source's size.
+    src = tmp_path / "wide.png"
+    img = Image.new("RGB", (1500, 600), (10, 10, 11))
+    ImageDraw.Draw(img).ellipse((100, 100, 500, 500), fill=(198, 255, 0))
+    img.save(src)
+    res = VectorCraftPipeline().convert(src, tmp_path / "wide.svg", mode="deterministic", backend="vtracer")
+    assert (res["final_metrics"]["width"], res["final_metrics"]["height"]) == ("1500", "600")
+
+
+def test_potrace_svg_size_is_in_pixels_not_points(tmp_path: Path) -> None:
+    pipe = VectorCraftPipeline()
+    if not pipe.potrace.is_available():
+        pytest.skip("potrace not installed")
+    src = tmp_path / "tri.png"
+    img = Image.new("L", (300, 200), 255)
+    ImageDraw.Draw(img).polygon([(150, 20), (280, 180), (20, 180)], fill=0)
+    img.save(src)
+    res = pipe.convert(src, tmp_path / "tri.svg", mode="deterministic", backend="potrace")
+    assert (res["final_metrics"]["width"], res["final_metrics"]["height"]) == ("300", "200")

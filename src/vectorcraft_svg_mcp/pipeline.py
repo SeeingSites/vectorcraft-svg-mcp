@@ -13,7 +13,7 @@ from .analyze import analyze_image_file
 from .backends import PotraceBackend, VectorCraftMcpBackend, VTracerBackend
 from .config import RuntimeConfig
 from .llm_router import HybridLlmRouter
-from .optimizer import inspect_svg, optimize_svg_string, score_svg_quality
+from .optimizer import inspect_svg, optimize_svg_string, score_svg_quality, set_intrinsic_size
 from .presets import get_preset
 
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -206,7 +206,7 @@ class VectorCraftPipeline:
                 resolved_backend = fallback
                 tuning_applies = False  # no model tuning was requested for this engine
                 result = self._run_backend(resolved_backend, work_img, resolved_preset, {})
-            svg_text = result.svg
+            svg_text = set_intrinsic_size(result.svg, analysis.width, analysis.height)
 
             opt_info: dict[str, Any] | None = None
             if optimize:
@@ -257,7 +257,7 @@ class VectorCraftPipeline:
                         resolved_preset,
                         {**overrides, **advice.recommended_overrides},
                     )
-                    retry_svg = retry_res.svg
+                    retry_svg = set_intrinsic_size(retry_res.svg, analysis.width, analysis.height)
                     retry_opt_info = None
                     if optimize:
                         retry_opt = optimize_svg_string(retry_svg, digits=preset_obj.scour_digits)
