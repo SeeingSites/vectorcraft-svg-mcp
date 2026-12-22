@@ -109,6 +109,27 @@ def ensure_viewbox(svg_text: str) -> str:
     return svg_text
 
 
+def set_intrinsic_size(svg_text: str, width: int, height: int) -> str:
+    """Make the SVG's width/height the source image's size in pixels.
+
+    Tracing can run on a downscaled copy (max_dimension), and potrace writes sizes in
+    points (600 px -> "600pt", which renders as 800 px). The viewBox keeps the traced
+    coordinate system, so only the displayed size changes.
+    """
+    svg_text = ensure_viewbox(svg_text)
+    match = re.search(r"<svg\b[^>]*>", svg_text)
+    if not match or "viewBox" not in match.group(0):
+        return svg_text
+    tag = match.group(0)
+    for name, value in (("width", width), ("height", height)):
+        pattern = rf'(\s){name}\s*=\s*(["\'])[^"\']*\2'
+        if re.search(pattern, tag):
+            tag = re.sub(pattern, rf'\g<1>{name}="{value}"', tag, count=1)
+        else:
+            tag = tag[:4] + f' {name}="{value}"' + tag[4:]
+    return svg_text[: match.start()] + tag + svg_text[match.end():]
+
+
 def _coordinate_extent(metrics: SvgMetrics) -> float:
     """Largest coordinate magnitude the document is drawn in (viewBox, else width/height)."""
     for raw in (metrics.view_box, f"{metrics.width or ''} {metrics.height or ''}"):
