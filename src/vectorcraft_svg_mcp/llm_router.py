@@ -59,6 +59,13 @@ def sanitize_overrides(raw: Any) -> tuple[dict[str, int], list[str]]:
     return clean, notes
 
 
+def _stats_json(analysis: ImageAnalysis) -> str:
+    """The statistics a model needs, without the file's path: it names the user and their folders."""
+    stats = analysis.to_dict()
+    stats.pop("path", None)
+    return json.dumps(stats)
+
+
 @dataclass
 class LlmAdvice:
     tier: str  # "none" | "local" | "frontier"
@@ -137,7 +144,7 @@ class HybridLlmRouter:
             "vtracer parameters, reply with ONLY a compact JSON object with keys:\n"
             f'  "overrides": {{optional subset of {_TUNABLE_PROMPT}}},\n'
             '  "critique": "one short sentence explaining the choice"\n\n'
-            f"Image analysis: {json.dumps(analysis.to_dict())}\n"
+            f"Image analysis: {_stats_json(analysis)}\n"
             f"Preset: {preset_name}\n"
             f"Current params: {json.dumps(current_params)}"
         )
@@ -156,7 +163,7 @@ class HybridLlmRouter:
             "Reply with ONLY a JSON object with keys:\n"
             f'  "overrides": {{subset of {_TUNABLE_PROMPT}}},\n'
             '  "critique": "brief diagnosis of path bloat or fidelity loss"\n\n'
-            f"Image analysis: {json.dumps(analysis.to_dict())}\n"
+            f"Image analysis: {_stats_json(analysis)}\n"
             f"Quality report: {json.dumps(quality_report)}\n"
             f"Previous params: {json.dumps(current_params)}"
         )

@@ -30,6 +30,15 @@ def discover_vectorcraft_cli() -> str | None:
     return None
 
 
+def _number(name: str, default: float) -> float:
+    """A number from the environment. Unset, blank (common in MCP client configs) or not a
+    number means the default, so a typo there can't stop the server from starting."""
+    try:
+        return float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
 @dataclass(frozen=True)
 class RuntimeConfig:
     vectorcraft_cli_path: str | None
@@ -55,9 +64,9 @@ class RuntimeConfig:
             frontier_llm_base_url=os.environ.get("FRONTIER_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
             frontier_llm_model=os.environ.get("FRONTIER_LLM_MODEL", "gpt-4.1-mini").strip(),
             frontier_api_key=os.environ.get("FRONTIER_API_KEY", "").strip(),
-            hybrid_quality_threshold=float(os.environ.get("HYBRID_QUALITY_THRESHOLD", "0.80")),
-            llm_timeout_seconds=float(os.environ.get("LLM_TIMEOUT_SECONDS", "30")),
-            vectorcraft_timeout_seconds=float(os.environ.get("VECTORCRAFT_TIMEOUT_SECONDS", "120")),
+            hybrid_quality_threshold=_number("HYBRID_QUALITY_THRESHOLD", 0.8),
+            llm_timeout_seconds=_number("LLM_TIMEOUT_SECONDS", 30.0),
+            vectorcraft_timeout_seconds=_number("VECTORCRAFT_TIMEOUT_SECONDS", 120.0),
         )
 
     @property

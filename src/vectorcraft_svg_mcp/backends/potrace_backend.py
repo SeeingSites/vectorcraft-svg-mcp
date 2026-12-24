@@ -9,9 +9,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageStat
 
-from ..analyze import single_ink_colour
+from ..analyze import INK_THRESHOLD, single_ink_colour
 
 from .base import BackendResult, VectorizerBackend
 
@@ -21,13 +21,25 @@ def _ink_mask(rgba: Image.Image) -> tuple[Image.Image, str]:
 
     Single-colour art on transparency is traced from its alpha channel, so white or light
     artwork is not lost against the white it would otherwise be flattened onto, and is
-    filled with its own colour. Anything else is flattened onto white and thresholded."""
+    filled with its own colour. Anything else is flattened onto white and thresholded, and
+    drawn in the colour of its darkest tenth: solid ink, not its soft edges."""
     ink = single_ink_colour(rgba)
     if ink is not None:
         return rgba.getchannel("A").point(lambda a: 0 if a >= 128 else 255, mode="1"), ink
     bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-    composited = Image.alpha_composite(bg, rgba).convert("L")
-    return composited.point(lambda p: 0 if p < 160 else 255, mode="1"), "#000000"
+    flat = Image.alpha_composite(bg, rgba).convert("RGB")
+    gray = flat.convert("L")
+    mask = gray.point(lambda p: 0 if p < INK_THRESHOLD else 255, mode="1")
+    hist = gray.histogram()[:INK_THRESHOLD]
+    dark = seen = 0
+    while dark < INK_THRESHOLD and seen < sum(hist) / 10:
+        seen += hist[dark]
+        dark += 1
+    if dark <= 24:  # black, give or take JPEG noise
+        return mask, "#000000"
+    solid = gray.point(lambda p: 255 if p < dark + 8 else 0, mode="L")
+    rgb = ImageStat.Stat(flat, mask=solid).median
+    return mask, "#{:02x}{:02x}{:02x}".format(*(int(c) for c in rgb))
 
 
 class PotraceBackend(VectorizerBackend):

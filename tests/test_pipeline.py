@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -91,3 +92,81 @@ def test_batch_convert(tmp_path: Path) -> None:
     assert report["failed"] == 0
     assert (out_dir / "a.svg").is_file()
     assert (out_dir / "b.svg").is_file()
+
+
+def _two_colour(size: tuple[int, int] = (300, 200)) -> Image.Image:
+    img = Image.new("RGB", size, (240, 240, 240))
+    ImageDraw.Draw(img).rectangle((0, 0, size[0] // 4, size[1]), fill=(220, 30, 30))
+    return img
+
+
+def _fills(svg: Path) -> set[str]:
+    found = re.findall(r'fill="#([0-9a-f]{6}|[0-9a-f]{3})"', svg.read_text().lower())
+    return {"#" + (c if len(c) == 6 else "".join(ch * 2 for ch in c)) for c in found}
+
+
+def test_grey_artwork_keeps_its_shades(tmp_path: Path) -> None:
+    """potrace only knows ink and paper: grey art must not come back black, or not at all."""
+    for name, inks in {"mid": [119], "light": [190], "both": [30, 200]}.items():
+        img = Image.new("RGB", (1600, 800), (255, 255, 255))
+        for i, v in enumerate(inks):
+            ImageDraw.Draw(img).ellipse((100 + i * 500, 200, 500 + i * 500, 600), fill=(v, v, v))
+        img.resize((400, 200), Image.Resampling.LANCZOS).save(tmp_path / f"{name}.png")
+        VectorCraftPipeline().convert(
+            tmp_path / f"{name}.png", tmp_path / f"{name}.svg", mode="deterministic"
+        )
+        shades = [int(c[1:3], 16) for c in _fills(tmp_path / f"{name}.svg")]
+        for ink in inks:
+            assert any(abs(s - ink) <= 8 for s in shades), (name, ink, shades)
+
+
+def test_photo_with_rotation_tag_is_traced_upright(tmp_path: Path) -> None:
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored lying on its side; shown turned 90 degrees clockwise
+    _two_colour().save(tmp_path / "phone.jpg", exif=exif)
+    for cap in (1024, 150, 0):
+        res = VectorCraftPipeline().convert(
+            tmp_path / "phone.jpg", tmp_path / "phone.svg", mode="deterministic", max_dimension=cap
+        )
+        metrics = res["final_metrics"]
+        assert (metrics["width"], metrics["height"]) == ("200", "300")
+        x, y, w, h = map(float, metrics["view_box"].split())
+        assert h > w
+
+
+def test_sixteen_bit_scan_keeps_its_shades(tmp_path: Path) -> None:
+    img = Image.new("I;16", (300, 200), 50000)
+    img.paste(9000, (40, 40, 160, 160))
+    img.save(tmp_path / "scan.png")
+    res = VectorCraftPipeline().convert(
+        tmp_path / "scan.png", tmp_path / "scan.svg", mode="deterministic", backend="vtracer"
+    )
+    # 9000 and 50000 of 65535 are shades 35 and 195 of 255; vtracer rounds colours a little.
+    shades = sorted(int(c[1:3], 16) for c in _fills(tmp_path / "scan.svg"))
+    assert res["final_metrics"]["shape_count"] == 2
+    assert abs(shades[0] - 35) <= 8 and abs(shades[1] - 195) <= 8, shades
+
+
+def test_batch_keeps_every_result(tmp_path: Path) -> None:
+    for name in ("logo.png", "logo.jpg", "LOGO.webp", "logo-png.bmp", "other.png"):
+        _two_colour((80, 60)).save(tmp_path / name)
+    rep = VectorCraftPipeline().batch_convert(tmp_path, mode="deterministic")
+    outputs = [r["output"] for r in rep["results"]]
+    assert rep["succeeded"] == 5
+    assert len({o.lower() for o in outputs}) == 5
+    assert sorted(p.name for p in (tmp_path / "svg_out").iterdir()) == [
+        "LOGO-webp.svg", "logo-jpg.svg", "logo-png-2.svg", "logo-png.svg", "other.svg",
+    ]
+
+
+def test_existing_svg_is_not_replaced_unless_named(tmp_path: Path) -> None:
+    _two_colour().save(tmp_path / "logo.png")
+    pipe = VectorCraftPipeline()
+    assert pipe.convert(tmp_path / "logo.png", mode="deterministic")["output_path"].endswith("logo.svg")
+    (tmp_path / "logo.svg").write_text("<svg>original artwork</svg>")
+    res = pipe.convert(tmp_path / "logo.png", mode="deterministic")
+    assert res["output_path"].endswith("logo.traced.svg")
+    assert any("logo.svg already exists" in w for w in res["warnings"])
+    assert "original artwork" in (tmp_path / "logo.svg").read_text()
+    pipe.convert(tmp_path / "logo.png", tmp_path / "logo.svg", mode="deterministic")
+    assert "original artwork" not in (tmp_path / "logo.svg").read_text()

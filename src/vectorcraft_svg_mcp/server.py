@@ -63,7 +63,8 @@ async def convert_image_to_svg(
 
     Args:
         input_path: Absolute or relative path to the input raster image.
-        output_path: Optional output .svg path (defaults to input stem + .svg).
+        output_path: Optional output .svg path (defaults to input stem + .svg, or .traced.svg
+            when that file already exists).
         mode: Workflow tier: 'deterministic' ($0), 'local' (local LLM tuning, $0),
               'hybrid' (local first, frontier only if quality < threshold), or 'frontier'.
         preset: Tracing preset: 'auto' | 'logo' | 'icon' | 'illustration' | 'photo' | 'pixel'.
@@ -133,7 +134,9 @@ async def batch_convert(
     optimize: bool = True,
     recursive: bool = False,
 ) -> str:
-    """Batch-convert all supported raster images in a directory to SVGs and return a summary report."""
+    """Batch-convert all supported raster images in a directory to SVGs and return a summary report.
+
+    Images that differ only by type (logo.png, logo.jpg) become logo-png.svg and logo-jpg.svg."""
     res = await _in_thread(
         _pipeline.batch_convert,
         input_dir=input_dir,

@@ -82,6 +82,17 @@ def test_malformed_local_model_reply_does_not_break_conversion(tmp_path: Path, f
     assert res["params_used"]["color_precision"] == 8
     assert res["params_used"]["max_iterations"] == 10  # preset value, model can't change it
     assert len(llm.calls) == 1
+    # Models get statistics, not where the file is: a path names the user and their folders.
+    assert "badge" not in llm.calls[0]["text"] and str(tmp_path) not in llm.calls[0]["text"]
+
+
+def test_blank_or_bad_numbers_in_the_environment_mean_the_default(monkeypatch) -> None:
+    monkeypatch.setenv("HYBRID_QUALITY_THRESHOLD", "")
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "30s")
+    monkeypatch.setenv("VECTORCRAFT_TIMEOUT_SECONDS", "45")
+    cfg = RuntimeConfig.from_env()
+    assert cfg.hybrid_quality_threshold == 0.80
+    assert (cfg.llm_timeout_seconds, cfg.vectorcraft_timeout_seconds) == (30.0, 45.0)
 
 
 def test_no_model_calls_when_backend_is_not_vtracer(tmp_path: Path, fake_llm_factory) -> None:

@@ -7,11 +7,56 @@ from math import gcd
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageFilter, ImageStat, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 
 # Share of pixels (after flattening onto white) whose gray level is a mid-tone.
 # Anti-aliased black-on-white art sits well under this; photos and color art sit well above.
 MONO_MIDTONE_MAX = 0.12
+
+EXIF_ORIENTATION = 0x0112
+
+
+def needs_normalizing(img: Image.Image) -> bool:
+    """True when the stored pixels are not what a viewer shows: phone photos carry a
+    rotation tag, and 16-bit greyscale scans lose everything but their darkest shades
+    when read as 8-bit."""
+    return img.getexif().get(EXIF_ORIENTATION, 1) != 1 or img.mode.startswith("I")
+
+
+def normalized(img: Image.Image) -> Image.Image:
+    """The image as a viewer shows it: turned upright, at most 8 bits per channel."""
+    img = ImageOps.exif_transpose(img)
+    if img.mode.startswith("I"):
+        deep = img.convert("I")
+        if img.mode != "I" or deep.getextrema()[1] > 255:
+            deep = deep.point(lambda v: v * (1 / 257))
+        img = deep.convert("L")
+    return img
+
+
+# potrace sees ink (darker than INK_THRESHOLD) and paper, nothing in between: a light grey
+# shape would vanish and a second shade of ink would turn into the first.
+INK_THRESHOLD = 160
+PAPER_MIN = 216
+
+
+def is_two_tone(gray: Image.Image) -> bool:
+    """True when the flat areas are one shade of ink on light paper. Only flat areas count:
+    anti-aliased and blurred edges pass through every shade."""
+    sample = gray.copy()
+    sample.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    spread = ImageChops.subtract(
+        sample.filter(ImageFilter.MaxFilter(3)), sample.filter(ImageFilter.MinFilter(3))
+    )
+    hist = sample.histogram(spread.point(lambda v: 255 if v <= 8 else 0))
+    ink = sum(hist[:INK_THRESHOLD])
+    seen = tone = 0
+    while ink and seen < ink / 2:
+        seen += hist[tone]
+        tone += 1
+    others = sum(n for v, n in enumerate(hist[:PAPER_MIN]) if not (ink and abs(v - tone + 1) <= 16))
+    return sum(hist[PAPER_MIN:]) > 0 and others <= max(0.003 * sum(hist), 0.05 * ink)
+
 
 # Pixel art is traced at its native resolution; past this size it is ordinary artwork.
 PIXEL_ART_MAX_NATIVE = 256
@@ -128,8 +173,10 @@ def analyze_image_file(
 
     with img_ctx as img:
         fmt = img.format or p.suffix.lstrip(".").upper() or "UNKNOWN"
-        width, height = img.size
         mode = img.mode
+        if needs_normalizing(img):
+            img = normalized(img)
+        width, height = img.size
 
         rgba = img.convert("RGBA")
         pixel_grid = detect_pixel_grid(rgba)
@@ -169,6 +216,8 @@ def analyze_image_file(
 
         # Edge density via FIND_EDGES
         gray = rgb.convert("L")
+        paper = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        two_tone = is_monochrome and is_two_tone(Image.alpha_composite(paper, rgba).convert("L"))
         gray_hist = gray.histogram()
         midtone_ratio = round(sum(gray_hist[40:216]) / total_px, 4)
         edges = gray.filter(ImageFilter.FIND_EDGES)
@@ -202,7 +251,9 @@ def analyze_image_file(
         complexity = "simple_mono"
         recommended_preset = "icon" if max(width, height) <= 512 else "logo"
         recommended_backend = (
-            "vectorcraft" if vectorcraft_available else ("potrace" if potrace_available else "vtracer")
+            "vectorcraft"
+            if vectorcraft_available
+            else ("potrace" if potrace_available and two_tone else "vtracer")
         )
         recommended_mode = "deterministic"
         frontier_needed = False
