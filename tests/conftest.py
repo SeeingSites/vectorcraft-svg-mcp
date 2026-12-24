@@ -72,7 +72,11 @@ class FakeLlm:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length) or b"{}")
                 fake.calls.append(
-                    {"model": body.get("model"), "auth": self.headers.get("Authorization")}
+                    {
+                        "model": body.get("model"),
+                        "auth": self.headers.get("Authorization"),
+                        "text": json.dumps(body.get("messages")),
+                    }
                 )
                 self._send({"choices": [{"message": {"content": fake.reply}}]})
 

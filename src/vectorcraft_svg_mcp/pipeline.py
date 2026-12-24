@@ -5,12 +5,19 @@ from __future__ import annotations
 import re
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-from .analyze import SOFT_ALPHA_MIN_RATIO, analyze_image_file, to_native_pixels
+from .analyze import (
+    SOFT_ALPHA_MIN_RATIO,
+    analyze_image_file,
+    needs_normalizing,
+    normalized,
+    to_native_pixels,
+)
 from .backends import PotraceBackend, VectorCraftMcpBackend, VTracerBackend
 from .config import RuntimeConfig
 from .llm_router import HybridLlmRouter
@@ -36,6 +43,28 @@ POSTERIZE_COLORS = 32
 # solid. Such images are traced once per band of alpha values and each band is drawn at
 # its mean opacity.
 ALPHA_BAND_EDGES = (16, 72, 128, 184, 240, 256)
+
+
+def _batch_targets(sources: list[Path]) -> list[Path]:
+    """Output path for each image, all different. logo.png and logo.jpg in one folder become
+    logo-png.svg and logo-jpg.svg. Compared without case, as macOS and Windows do."""
+    def key(p: Path) -> str:
+        return str(p).casefold()
+
+    stems = Counter(key(s.with_suffix(".svg")) for s in sources)
+    used = {k for k, n in stems.items() if n == 1}
+    targets = []
+    for s in sources:
+        target = s.with_suffix(".svg")
+        if stems[key(target)] > 1:
+            name, n = f"{s.stem}-{s.suffix[1:].lower()}", 1
+            target = s.with_name(f"{name}.svg")
+            while key(target) in used:
+                n += 1
+                target = s.with_name(f"{name}-{n}.svg")
+            used.add(key(target))
+        targets.append(target)
+    return targets
 
 
 class VectorCraftPipeline:
@@ -114,21 +143,21 @@ class VectorCraftPipeline:
         raise ValueError(f"Unknown backend {requested!r}. Valid: auto, vectorcraft, vtracer, potrace")
 
     def _preprocess_image(self, src: Path, max_dimension: int | None, tmp_dir: Path) -> Path:
-        if not max_dimension or max_dimension <= 0:
-            return src
         with Image.open(src) as img:
-            if max(img.size) <= max_dimension:
+            too_big = bool(max_dimension and max_dimension > 0 and max(img.size) > max_dimension)
+            if not too_big and not needs_normalizing(img):
                 return src
-            resized = img.copy()
-            resized.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
-            out = tmp_dir / f"{src.stem}_resized.png"
-            resized.save(out, format="PNG")
+            ready = normalized(img) if needs_normalizing(img) else img.copy()
+            if too_big:
+                ready.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+            out = tmp_dir / f"{src.stem}_prepared.png"
+            ready.save(out, format="PNG")
             return out
 
     def _native_pixels(self, src: Path, grid: int, tmp_dir: Path) -> Path:
         with Image.open(src) as img:
             out = tmp_dir / f"{src.stem}_native.png"
-            to_native_pixels(img, grid).save(out, format="PNG")
+            to_native_pixels(normalized(img), grid).save(out, format="PNG")
             return out
 
     def _posterize(self, img_path: Path, tmp_dir: Path, colors: int = POSTERIZE_COLORS) -> Path:
@@ -214,11 +243,18 @@ class VectorCraftPipeline:
         if not src.is_file():
             raise FileNotFoundError(f"Input image not found: {src}")
 
-        out_svg = (
-            Path(output_path).expanduser().resolve()
-            if output_path
-            else src.with_suffix(".svg")
-        )
+        warnings: list[str] = []
+        if output_path:
+            out_svg = Path(output_path).expanduser().resolve()
+        else:
+            out_svg = src.with_suffix(".svg")
+            if out_svg.exists():
+                # It may be the original artwork: never replace a file nobody named.
+                kept, out_svg = out_svg, src.with_suffix(".traced.svg")
+                warnings.append(
+                    f"{kept.name} already exists, so the result was written to {out_svg.name}. "
+                    "Pass output_path to choose the file."
+                )
         out_svg.parent.mkdir(parents=True, exist_ok=True)
 
         threshold = (
@@ -240,7 +276,6 @@ class VectorCraftPipeline:
         tiers_invoked: list[str] = ["deterministic"]
         llm_notes: list[dict[str, Any]] = []
         overrides: dict[str, Any] = {}
-        warnings: list[str] = []
 
         # Model tuning only knows vtracer's parameters, so skip the calls (and any cost)
         # when another engine will do the tracing.
@@ -452,9 +487,9 @@ class VectorCraftPipeline:
         failed = 0
         total_svg_bytes = 0
 
-        for f in files:
-            rel = f.relative_to(in_dir)
-            target = (out_dir / rel).with_suffix(".svg")
+        targets = _batch_targets([f.relative_to(in_dir) for f in files])
+        for f, target_rel in zip(files, targets):
+            target = out_dir / target_rel
             try:
                 res = self.convert(
                     input_path=f,
