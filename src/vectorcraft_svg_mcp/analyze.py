@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass
-from math import gcd
+from itertools import combinations
+from math import dist, gcd
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +89,59 @@ def detect_pixel_grid(img: Image.Image) -> int:
     return 1
 
 
+# Pixel art at its native size (one pixel per cell, like a 16 px sprite) has no blocks to
+# find. What gives it away is size, hard edges and a small palette with every colour used
+# on purpose; anti-aliasing leaves many in-between shades of a pixel or two each.
+NATIVE_PIXEL_MAX_SIDE = 64
+NATIVE_PIXEL_MAX_COLORS = 32
+NATIVE_PIXEL_MAX_RARE = 0.25
+
+
+def is_native_pixel_art(img: Image.Image) -> bool:
+    w, h = img.size
+    if max(w, h) > NATIVE_PIXEL_MAX_SIDE or min(w, h) < PIXEL_ART_MIN_NATIVE:
+        return False
+    colors = img.convert("RGBA").getcolors(w * h) or []
+    if any(5 < c[3] < 250 for _, c in colors):
+        return False  # soft edges
+    visible = [n for n, c in colors if c[3] >= 250]
+    clear = sum(n for n, c in colors if c[3] <= 5)
+    if not visible or len(visible) + bool(clear) < 2 or len(visible) > NATIVE_PIXEL_MAX_COLORS:
+        return False
+    rare = sum(1 for n in visible if n < max(2, 0.004 * sum(visible)))
+    return rare <= NATIVE_PIXEL_MAX_RARE * len(visible)
+
+
+# Dithering fakes a shade with a fine mix of dots, which traces to thousands of specks. In
+# a dithered image many pixels differ from the neighbours on both sides; drawings, text and
+# flat art have few such pixels, and photos have far more colours.
+DITHER_MAX_COLORS = 64
+DITHER_MIN_SHARE = 0.2
+DITHER_MIN_SIDE = 48
+
+
+def is_dithered(img: Image.Image) -> bool:
+    w, h = img.size
+    if min(w, h) < DITHER_MIN_SIDE:
+        return False
+    rgba = img.convert("RGBA")
+    if rgba.getcolors(DITHER_MAX_COLORS) is None:
+        return False
+    rgb = rgba.convert("RGB")
+    lone = None
+    for dx, dy in ((1, 0), (-1, 0)):
+        differs = ImageChops.difference(rgb, ImageChops.offset(rgb, dx, dy))
+        mask = differs.convert("L").point(lambda v: 255 if v > 8 else 0)
+        lone = mask if lone is None else ImageChops.multiply(lone, mask)
+    assert lone is not None
+    return ImageStat.Stat(lone).mean[0] / 255.0 >= DITHER_MIN_SHARE
+
+
+def undithered(img: Image.Image) -> Image.Image:
+    """The shades a dithered image stands for: each pixel mixed with its neighbours."""
+    return img.convert("RGBA").convert("RGBa").filter(ImageFilter.GaussianBlur(1.5)).convert("RGBA")
+
+
 # Single-colour artwork on transparency (icons, one-colour logos, white wordmarks) traces
 # best from its alpha channel with potrace, filled with its own colour.
 SINGLE_INK_MAX_STDDEV = 12.0
@@ -117,10 +172,59 @@ def single_ink_colour(img: Image.Image) -> str | None:
 SOFT_ALPHA_MIN_RATIO = 0.10
 
 
+# In an image this small (the longer side, in pixels) edges alone can pass that share, so
+# only transparency more than an edge wide counts.
+TINY_MAX_SIDE = 96
+
+
 def soft_alpha_ratio(img: Image.Image) -> float:
-    hist = img.convert("RGBA").getchannel("A").histogram()
+    alpha = img.convert("RGBA").getchannel("A")
+    if max(img.size) <= TINY_MAX_SIDE:
+        soft = alpha.point(lambda a: 255 if 16 <= a < 240 else 0)
+        if not soft.filter(ImageFilter.MinFilter(3)).getbbox():
+            return 0.0
+    hist = alpha.histogram()
     visible = sum(hist[16:])
     return round(sum(hist[16:240]) / visible, 4) if visible else 0.0
+
+
+# The colours a tiny drawing is made of, without the in-between shades of its soft edges.
+ARTWORK_MAX_COLOURS = 24
+ARTWORK_SAME_COLOUR = 24.0
+ARTWORK_MIN_COVER = 0.8
+
+
+def artwork_colours(img: Image.Image) -> list[tuple[int, int, int]]:
+    """Most used first. A shade that lies between two colours used more is an edge between
+    them, not a colour of its own. Empty when a few flat colours don't account for the
+    picture, as in a thumbnail of a photo."""
+    rgba = img.convert("RGBA")
+    opaque = Counter(c[:3] for n, c in rgba.getcolors(rgba.width * rgba.height) or [] if c[3] >= 200 for _ in range(n))
+    # Group near-identical shades (gradients and JPEG noise) under the most used one.
+    groups: list[list[Any]] = []
+    for colour, n in opaque.most_common():
+        for g in groups:
+            if dist(g[0], colour) <= ARTWORK_SAME_COLOUR:
+                g[1] += n
+                break
+        else:
+            groups.append([colour, n])
+    groups.sort(key=lambda g: -g[1])
+    kept: list[list[Any]] = []
+    explained = 0
+    for colour, n in groups:
+        between = any(
+            n < 0.6 * min(na, nb) and dist(a, colour) + dist(colour, b) <= 1.06 * dist(a, b)
+            for (a, na), (b, nb) in combinations(kept, 2)
+        )
+        if between:
+            explained += n
+        elif n >= 2 and len(kept) < ARTWORK_MAX_COLOURS:
+            kept.append([colour, n])
+            explained += n
+    if explained < ARTWORK_MIN_COVER * sum(opaque.values()):
+        return []
+    return [tuple(c) for c, _ in kept]
 
 
 def to_native_pixels(img: Image.Image, grid: int) -> Image.Image:
@@ -145,6 +249,8 @@ class ImageAnalysis:
     ink_colour: str | None  # set when the image is one colour on transparency
     soft_alpha: float  # share of visible pixels that are partly transparent
     pixel_grid: int  # k > 1: pixel art made of k x k blocks (see detect_pixel_grid)
+    native_pixel_art: bool  # pixel art with one pixel per cell
+    dithered: bool  # shades made of a fine mix of dots; smoothed before tracing
     complexity: str  # "pixel_art" | "simple_mono" | "logo_icon" | "illustration" | "complex_photo"
     recommended_preset: str  # "pixel" | "logo" | "icon" | "illustration" | "photo"
     recommended_backend: str  # "vectorcraft" | "vtracer" | "potrace"
@@ -180,6 +286,10 @@ def analyze_image_file(
 
         rgba = img.convert("RGBA")
         pixel_grid = detect_pixel_grid(rgba)
+        native_pixel_art = pixel_grid == 1 and is_native_pixel_art(rgba)
+        dithered = pixel_grid == 1 and not native_pixel_art and is_dithered(rgba)
+        if dithered:
+            rgba = undithered(rgba)
         ink_colour = single_ink_colour(rgba)
         soft_alpha = soft_alpha_ratio(rgba)
         # Downsample copy for fast, consistent analysis
@@ -225,14 +335,14 @@ def analyze_image_file(
         edge_density = round(edge_mean / 255.0, 4)
 
     # Classify complexity and recommend preset + workflow tier
-    if pixel_grid > 1:
+    if pixel_grid > 1 or native_pixel_art:
         complexity = "pixel_art"
         recommended_preset = "pixel"
         recommended_backend = "vectorcraft" if vectorcraft_available else "vtracer"
         recommended_mode = "deterministic"
         frontier_needed = False
         reasoning = (
-            f"Pixel art ({pixel_grid}x{pixel_grid} blocks of identical pixels); tracing each "
+            f"Pixel art ({f'{pixel_grid}x{pixel_grid} blocks of identical pixels' if pixel_grid > 1 else 'at its native size'}); tracing each "
             "native pixel as a square reproduces it exactly."
         )
     elif ink_colour is not None:
@@ -307,6 +417,8 @@ def analyze_image_file(
         ink_colour=ink_colour,
         soft_alpha=soft_alpha,
         pixel_grid=pixel_grid,
+        native_pixel_art=native_pixel_art,
+        dithered=dithered,
         complexity=complexity,
         recommended_preset=recommended_preset,
         recommended_backend=recommended_backend,

@@ -13,10 +13,13 @@ from PIL import Image
 
 from .analyze import (
     SOFT_ALPHA_MIN_RATIO,
+    TINY_MAX_SIDE,
     analyze_image_file,
+    artwork_colours,
     needs_normalizing,
     normalized,
     to_native_pixels,
+    undithered,
 )
 from .backends import PotraceBackend, VectorCraftMcpBackend, VTracerBackend
 from .config import RuntimeConfig
@@ -39,10 +42,19 @@ GRADIENT_RETRY_MAX_FILLS = 2
 GRADIENT_RETRY_MIN_PALETTE = 16
 POSTERIZE_COLORS = 32
 
+# vtracer works to the nearest pixel, so on a tiny anti-aliased icon a thin stroke is lost
+# or doubled. Such images are enlarged smoothly first, which gives it room to follow edges.
+TINY_WORK_SIDE = 320
+
 # vtracer draws every shape opaque, so shadows, glows and semi-transparent fills come out
 # solid. Such images are traced once per band of alpha values and each band is drawn at
 # its mean opacity.
 ALPHA_BAND_EDGES = (16, 72, 128, 184, 240, 256)
+
+
+def _is_blank(path: Path) -> bool:
+    with Image.open(path) as img:
+        return img.convert("RGBA").getcolors(1) is not None
 
 
 def _batch_targets(sources: list[Path]) -> list[Path]:
@@ -158,6 +170,35 @@ class VectorCraftPipeline:
         with Image.open(src) as img:
             out = tmp_dir / f"{src.stem}_native.png"
             to_native_pixels(normalized(img), grid).save(out, format="PNG")
+            return out
+
+    def _undither(self, img_path: Path, tmp_dir: Path) -> Path:
+        with Image.open(img_path) as img:
+            out = tmp_dir / f"{img_path.stem}_smooth.png"
+            undithered(img).save(out, format="PNG")
+            return out
+
+    def _enlarge(self, img_path: Path, tmp_dir: Path, soft_alpha: bool) -> Path | None:
+        """A tiny image, enlarged so its thin strokes are several pixels wide, with every
+        soft edge settled on one side or the other: crisp shapes in the artwork's colours."""
+        with Image.open(img_path) as img:
+            colours = artwork_colours(img)
+            if not colours:
+                return None  # a photo or texture: enlarging only adds weight
+            k = max(2, TINY_WORK_SIDE // max(img.size))
+            out = tmp_dir / f"{img_path.stem}_large.png"
+            big = img.convert("RGBA").resize(
+                (img.width * k, img.height * k), Image.Resampling.BICUBIC
+            )
+            palette = Image.new("P", (1, 1))
+            flat = [v for c in colours for v in c]
+            palette.putpalette(flat + flat[:3] * (256 - len(colours)))
+            alpha = big.getchannel("A")
+            if not soft_alpha:
+                alpha = alpha.point(lambda a: 255 if a >= 128 else 0)
+            big = big.convert("RGB").quantize(palette=palette, dither=Image.Dither.NONE).convert("RGBA")
+            big.putalpha(alpha)
+            big.save(out, format="PNG")
             return out
 
     def _posterize(self, img_path: Path, tmp_dir: Path, colors: int = POSTERIZE_COLORS) -> Path:
@@ -314,6 +355,21 @@ class VectorCraftPipeline:
                 work_img = self._native_pixels(src, analysis.pixel_grid, Path(tmp))
             else:
                 work_img = self._preprocess_image(src, max_dimension, Path(tmp))
+            prepared: list[str] = []
+            if analysis.dithered and resolved_preset != "pixel":
+                work_img = self._undither(work_img, Path(tmp))
+                prepared.append("Dithered shades were smoothed into flat tones before tracing.")
+            if (
+                resolved_backend == "vtracer"
+                and resolved_preset != "pixel"
+                and max(analysis.width, analysis.height) <= TINY_MAX_SIDE
+            ):
+                large = self._enlarge(
+                    work_img, Path(tmp), analysis.soft_alpha >= SOFT_ALPHA_MIN_RATIO
+                )
+                if large is not None:
+                    work_img = large
+                    prepared.append("The image is tiny, so it was enlarged before tracing.")
             try:
                 result = self._run_backend(resolved_backend, work_img, resolved_preset, overrides)
             except Exception as exc:
@@ -358,6 +414,7 @@ class VectorCraftPipeline:
                         f"traced again from a {POSTERIZE_COLORS}-colour copy (stepped bands)."
                     )
                     result = retry
+            result.notes.extend(prepared)
             svg_text = set_intrinsic_size(result.svg, analysis.width, analysis.height)
             if resolved_preset == "pixel":
                 svg_text = set_root_attribute(svg_text, "shape-rendering", "crispEdges")
@@ -436,6 +493,9 @@ class VectorCraftPipeline:
             warnings.append(
                 "The SVG has no vector shapes (blank or tiny image, or the engine traced nothing)."
             )
+        elif _is_blank(src):
+            # Newer vtracer draws a blank page as one full-size rectangle.
+            warnings.append("The image is blank: one flat colour, so there was nothing to trace.")
 
         return {
             "ok": True,

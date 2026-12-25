@@ -58,14 +58,32 @@ Soft-transparency images 0.653 → 0.924 SSIM (colour error 19.4 → 1.4, opaque
 0.818 on white but better on black and in alpha. Median over all images 0.947 → 0.948;
 images under 0.8 SSIM 26 → 19.
 
+## Tiny icons, native-size pixel art and dithering (fourth round)
+
+- **Tiny multi-colour artwork** (up to 96 px) is enlarged before tracing, with each soft edge
+  settled on one of the artwork's own colours, so thin strokes survive and shapes stay sharp.
+  24 Twemoji drawn at each size, SSIM at that size and, scaled up to 256 px, against the
+  original drawing:
+
+  | Size | SSIM before → after | against the original at 256 px | median kB |
+  |---|---|---|---|
+  | 24 px | 0.744 → 0.971 | 0.767 → 0.852 | 1 → 11 |
+  | 36 px | 0.798 → 0.970 | 0.823 → 0.922 | 1 → 10 |
+  | 48 px | 0.827 → 0.968 | 0.831 → 0.933 | 2 → 10 |
+  | 64 px | 0.840 → 0.970 | 0.842 → 0.948 | 3 → 11 |
+  | 96 px | 0.869 → 0.965 | 0.863 → 0.953 | 4 → 9 |
+
+  Thumbnails of photos and smooth gradients are left as they were.
+- **Pixel art at its native size** (up to 64 px, hard edges, at most 32 colours) is recognised
+  and traced exactly, one square per pixel.
+- **Dithered pictures** are smoothed into tones first. A 256 px radial gradient dithered to
+  black and white: 2219 specks → 179 shapes, 329 → 96 kB.
+
 ## What still loses detail
 
 - **Small text** (under ~16 px) is kept as blobs, not letters. Tracing cannot do better;
   OCR to `<text>` would.
 - **Soft transparency** comes back in five opacity steps, so a smooth shadow shows faint
   rings up close.
-- **Pixel art at its native size** (one pixel per cell, e.g. a 16 px sprite) and sprite
-  sheets of tiny anti-aliased sprites still blur; only up-scaled pixel art is detected.
-- **Tiny multi-colour icons** (24–64 px) lose thin strokes: there are too few pixels to
-  trace. Single-colour ones now trace well.
-- **Dithered and halftone images** do not vectorize.
+- **Sprite sheets** of tiny anti-aliased sprites over 96 px in total still blur.
+- **Halftone prints** (large dots) are traced dot by dot.
