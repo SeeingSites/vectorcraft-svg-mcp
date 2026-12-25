@@ -198,7 +198,7 @@ def test_unreadable_image_gives_clear_error(tmp_path: Path) -> None:
 def test_blank_image_warns(tmp_path: Path) -> None:
     Image.new("RGB", (64, 64), (255, 255, 255)).save(tmp_path / "blank.png")
     res = VectorCraftPipeline().convert(tmp_path / "blank.png", tmp_path / "blank.svg", mode="deterministic")
-    assert any("no vector shapes" in w for w in res["warnings"])
+    assert any("blank" in w for w in res["warnings"])
 
 
 # --- VectorCraft bridge -----------------------------------------------------------------

@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 
-from vectorcraft_svg_mcp.analyze import analyze_image_file, detect_pixel_grid
+from vectorcraft_svg_mcp.analyze import (
+    analyze_image_file,
+    detect_pixel_grid,
+    is_dithered,
+    is_native_pixel_art,
+)
 from vectorcraft_svg_mcp.optimizer import count_fill_colors, optimize_svg_string, plain_root_numbers
 from vectorcraft_svg_mcp.pipeline import VectorCraftPipeline
 
@@ -284,3 +289,65 @@ def test_crisp_edged_logo_is_not_traced_in_bands(tmp_path: Path) -> None:
     logo = big.resize((200, 200), Image.Resampling.LANCZOS)  # anti-aliased edges only
     assert soft_alpha_ratio(logo) < SOFT_ALPHA_MIN_RATIO
     assert soft_alpha_ratio(_card_with_shadow()) >= SOFT_ALPHA_MIN_RATIO
+
+
+# --- tiny icons, native-size pixel art and dithered pictures --------------------------
+
+
+def _tiny_icon(side: int) -> Image.Image:
+    """A soft-edged icon in three flat colours, drawn large and shrunk."""
+    big = Image.new("RGBA", (side * 16, side * 16), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    s = side * 16
+    d.ellipse((s * 0.05, s * 0.05, s * 0.95, s * 0.95), fill=(255, 204, 77, 255))
+    for x in (0.33, 0.67):
+        d.ellipse((s * (x - 0.05), s * 0.3, s * (x + 0.05), s * 0.45), fill=(102, 69, 0, 255))
+    d.arc((s * 0.25, s * 0.3, s * 0.75, s * 0.78), 20, 160, fill=(221, 46, 68, 255), width=s // 16)
+    return big.resize((side, side), Image.Resampling.LANCZOS)
+
+
+@needs_cairo
+@pytest.mark.parametrize("side", [24, 32, 64])
+def test_tiny_icons_keep_thin_strokes(tmp_path: Path, side: int) -> None:
+    img = _tiny_icon(side)
+    img.save(tmp_path / "icon.png")
+    res = VectorCraftPipeline().convert(
+        tmp_path / "icon.png", tmp_path / "icon.svg", mode="deterministic", backend="vtracer"
+    )
+    assert res["preset_used"] != "pixel"
+    assert any("tiny" in n for n in res["notes"])
+    assert _mean_abs_diff(_on(img, (255, 255, 255)), _on(_render(tmp_path / "icon.svg", img.size), (255, 255, 255))) < 6
+    # Enlarged, it is the drawing: sharp shapes, not blobs or blocks.
+    truth = _on(_tiny_icon(256), (255, 255, 255))
+    assert _mean_abs_diff(truth, _on(_render(tmp_path / "icon.svg", (256, 256)), (255, 255, 255))) < 9
+    assert (tmp_path / "icon.svg").stat().st_size < 20_000
+
+
+def test_native_pixel_art_is_told_from_icons_and_blanks() -> None:
+    assert is_native_pixel_art(_sprite(1))
+    assert not is_native_pixel_art(_tiny_icon(24))
+    assert not is_native_pixel_art(Image.new("RGB", (16, 16), "white"))
+    assert not is_native_pixel_art(Image.new("RGB", (200, 200), "white"))
+
+
+@needs_cairo
+def test_native_size_sprite_is_traced_exactly(tmp_path: Path) -> None:
+    img = _sprite(1)
+    img.save(tmp_path / "s.png")
+    res = VectorCraftPipeline().convert(tmp_path / "s.png", tmp_path / "s.svg", mode="deterministic")
+    assert res["preset_used"] == "pixel"
+    big = _on(img.resize((160, 160), Image.Resampling.NEAREST), (255, 255, 255))
+    assert _mean_abs_diff(big, _on(_render(tmp_path / "s.svg", (160, 160)), (255, 255, 255))) < 1
+
+
+@needs_cairo
+def test_dithered_shades_become_tones_not_specks(tmp_path: Path) -> None:
+    shades = Image.radial_gradient("L")
+    shades.convert("1").save(tmp_path / "d.png")
+    assert is_dithered(shades.convert("1"))
+    assert not is_dithered(shades) and not is_dithered(_sprite(8)) and not is_dithered(_tiny_icon(64))
+    res = VectorCraftPipeline().convert(tmp_path / "d.png", tmp_path / "d.svg", mode="deterministic")
+    assert any("Dithered" in n for n in res["notes"])
+    assert res["final_metrics"]["shape_count"] < 600
+    out = _on(_render(tmp_path / "d.svg", shades.size), (255, 255, 255))
+    assert _mean_abs_diff(shades.convert("RGB"), out) < 16
