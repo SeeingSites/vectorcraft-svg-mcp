@@ -43,6 +43,8 @@ scanner, with nothing shown to be exploitable.
 
 ## Dependencies
 
-Dependency updates arrive as pull requests from Dependabot and are reviewed by hand. If you
-believe a library we ship is vulnerable in a way that reaches our users, say so in your report
-rather than opening a pull request that bumps it — the version is rarely the whole story.
+Dependency updates arrive as pull requests from Dependabot. Minor and patch updates merge
+themselves once every check on the tested commit is green; a major update waits for a person to
+read it. If you believe a library we ship is vulnerable in a way that reaches our users, say so
+in your report rather than opening a pull request that bumps it — the version is rarely the whole
+story.
